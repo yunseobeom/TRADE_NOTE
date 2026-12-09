@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -33,7 +33,7 @@ def shell(body):
     return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><title>TRADE NOTE</title><style>'+CSS+'</style><main><h1>TRADE NOTE</h1><p class="sub">국내주식 실현손익 달력 · v'+VERSION+'</p>'+body+'</main></html>'
 
 def login_page(message=""):
-    return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 실현손익을 자동 조회합니다.</p><form method="post" action="/login"><label>진단 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 비밀번호와 거래내역은 브라우저 저장소에 저장하지 않음</small></section>')
+    return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 실현손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 로그인 최대 12시간 유지 · Safari 암호 자동완성 사용 가능</small></section>')
 
 def dec(value):
     if value is None or str(value).strip() == "":
@@ -208,10 +208,54 @@ def snapshot():
         CACHE_TIME=time.monotonic()
         return CACHE
 
+def diagnostic_report(data):
+    """Reviewable snapshot; no account identifiers, credentials, or stock names/codes."""
+    aliases = {}
+    def normalize(row):
+        code = row["ticker"]
+        if code not in aliases:
+            aliases[code] = "STOCK_%03d" % (len(aliases) + 1)
+        return {k:v for k,v in row.items() if k not in ("ticker","name","t")} | {"stock":aliases[code]}
+    trades = [normalize(t) for t in data["trades"]]
+    holdings = [normalize(t) for t in data["holdings"]]
+    profits = [normalize(t) for t in data["profits"]]
+    dates = sorted({t["day"] for t in trades} | set(data["daily"]) | {p["day"] for p in profits})
+    per_day = []
+    for day in dates:
+        ts = [t for t in trades if t["day"] == day]
+        ps = [p for p in profits if p["day"] == day]
+        reported = data["daily"].get(day, {})
+        pnl = reported.get("pnl")
+        details = sum((p["pnl"] for p in ps), Decimal(0))
+        delta = pnl-details if pnl is not None and data["ok"]["daily"] and data["ok"]["profits"] else None
+        per_day.append(dict(date=day, buys=sum(t["side"]=="02" for t in ts), sells=sum(t["side"]=="01" for t in ts),
+                            broker_realized_pnl=pnl, broker_rate=reported.get("rate"),
+                            item_realized_pnl=details if data["ok"]["profits"] else None,
+                            difference=delta, matches=delta==0 if delta is not None else None))
+    monthly = []
+    for month in sorted({d.strftime("%Y-%m") for d in dates}):
+        rows = [r for r in per_day if r["date"].strftime("%Y-%m") == month and r["broker_realized_pnl"] is not None]
+        total = sum((r["broker_realized_pnl"] for r in rows), Decimal(0)) if rows and data["ok"]["daily"] else None
+        monthly.append(dict(month=month, broker_realized_pnl=total, daily_profit_rows=len(rows)))
+    return dict(schema="trade-note-diagnostic-1", version=VERSION, currency="KRW",
+                privacy="Stock names and codes are replaced with report-local aliases; financial amounts and dates remain sensitive.",
+                source="KIS domestic read-only API", start=data["start"], end=data["end"], fetched_at=data["stamp"],
+                complete=data["ok"], counts=dict(trades=len(trades), buys=sum(t["side"]=="02" for t in trades),
+                sells=sum(t["side"]=="01" for t in trades), holdings=len(holdings), realized_profit_rows=len(profits), daily_rows=len(data["daily"])),
+                monthly=monthly, daily=per_day, trades=trades, holdings=holdings, realized_profit=profits)
+
+def report_json(data):
+    def serialize(value):
+        if isinstance(value, Decimal): return str(value)
+        if isinstance(value, (dt.date,dt.datetime)): return value.isoformat()
+        raise TypeError("unsupported type")
+    return json.dumps(diagnostic_report(data),default=serialize,ensure_ascii=False,indent=2,allow_nan=False)
+
 def render(data):
     start,end=data["start"],data["end"]
     ok=data["ok"]
     body='<div class="row"><small>조회 기준 '+e(data["stamp"].strftime("%Y-%m-%d %H:%M KST"))+'</small><div><a class="btn" href="/app">새로고침</a> <a href="/logout">로그아웃</a></div></div>'
+    body+='<div class="row"><a class="btn" href="/report.json">JSON 검증 파일 저장</a><small>종목명·계좌정보 제외, 실제 손익 포함</small></div>'
     body+='<p class="sub">최근 30일 '+e(start)+' ~ '+e(end)+' · 실제 증권사 조회 기준 · 최대 2분 캐시</p>'
     if not all(ok.values()):
         labels={"trades":"체결","holdings":"보유잔고","profits":"종목별 손익","daily":"일별 손익"}
@@ -271,12 +315,12 @@ def create_session():
             if SESSIONS[k]<=now: SESSIONS.pop(k,None)
         if len(SESSIONS)>=10: SESSIONS.pop(next(iter(SESSIONS)))
         token=secrets.token_urlsafe(32)
-        SESSIONS[token]=now+1800
+        SESSIONS[token]=now+43200
         return token
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
-    def reply(self,status,content="",cookie=None,location=None,mime="text/html; charset=utf-8"):
+    def reply(self,status,content="",cookie=None,location=None,mime="text/html; charset=utf-8",filename=None):
         raw=content.encode()
         self.send_response(status)
         self.send_header("Content-Type",mime)
@@ -286,6 +330,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Strict-Transport-Security","max-age=31536000")
+        if filename: self.send_header("Content-Disposition",'attachment; filename="'+filename+'"')
         if cookie: self.send_header("Set-Cookie",cookie)
         if location: self.send_header("Location",location)
         self.end_headers()
@@ -299,6 +344,15 @@ class Handler(BaseHTTPRequestHandler):
             with SESSION_LOCK:
                 if token: SESSIONS.pop(token,None)
             self.reply(303,cookie="tn_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",location="/");return
+        if path=="/report.json":
+            if not token:
+                self.reply(303,location="/");return
+            try:
+                data=snapshot()
+                self.reply(200,report_json(data),mime="application/json; charset=utf-8",filename="TRADE_NOTE_"+VERSION+"_"+data["end"].isoformat()+".json")
+            except Exception:
+                self.reply(503,shell('<section><p>JSON 생성 실패. 다시 조회하세요.</p><a href="/app">돌아가기</a></section>'))
+            return
         if path not in ("/","/app","/diagnostic","/index.html"):
             self.reply(404,"Not found",mime="text/plain");return
         if not token:
@@ -325,7 +379,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(expected)<24 or not hmac.compare_digest(p.encode(),expected.encode()):
             self.reply(403,login_page("비밀번호를 확인하세요."));return
         token=create_session()
-        self.reply(303,cookie="tn_session="+token+"; Max-Age=1800; Path=/; Secure; HttpOnly; SameSite=Strict",location="/app")
+        self.reply(303,cookie="tn_session="+token+"; Max-Age=43200; Path=/; Secure; HttpOnly; SameSite=Strict",location="/app")
 
 def startup_check():
     try:
@@ -337,7 +391,10 @@ def startup_check():
     try:
         data=snapshot()
         html=render(data)
-        print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000}),flush=True)
+        exported=json.loads(report_json(data))
+        assert exported["counts"]["trades"]==len(data["trades"])
+        assert "ticker" not in exported["trades"][0] if exported["trades"] else True
+        print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000,"report_ok":exported["schema"]=="trade-note-diagnostic-1","report_daily_matches":sum(row["matches"] is True for row in exported["daily"]),"report_daily_differences":sum(row["matches"] is False for row in exported["daily"])}),flush=True)
     except Exception:
         print("TRADE_NOTE_APP_CHECK FAILED",flush=True)
 
