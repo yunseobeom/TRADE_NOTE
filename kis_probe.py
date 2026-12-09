@@ -1,4 +1,4 @@
-"""Read-only KIS connectivity probe; never prints account, token or trade data."""
+"""Read-only KIS probe. Never emits account numbers or secrets. Private preview is opt-in."""
 import datetime as dt
 import json
 import os
@@ -22,6 +22,36 @@ def request(path, headers, params=None, payload=None):
 def safe_code(value):
     value = str(value or "")
     return value if re.fullmatch(r"[A-Z]{2,6}[0-9]{2,8}", value) else "UNAVAILABLE"
+
+def summarize_rows(rows, result, start, today):
+    """Allowlist only candidate execution fields; no account or credential data."""
+    items = []
+    filled = 0
+    fields = set()
+    allowed = ("ord_dt", "pdno", "sll_buy_dvsn_cd", "ft_ccld_qty", "ft_ccld_unpr3")
+    for raw in rows:
+        if not isinstance(raw, dict):
+            continue
+        row = {str(k).lower(): v for k, v in raw.items()}
+        fields.update(k for k in allowed if k in row)
+        def field(name, pattern):
+            value = str(row.get(name, "")).strip()
+            return value if re.fullmatch(pattern, value) else ""
+        ticker = field("pdno", r"[A-Za-z0-9.\-]{1,24}")
+        date = field("ord_dt", r"[0-9]{8}")
+        side = field("sll_buy_dvsn_cd", r"0[12]")
+        qty = field("ft_ccld_qty", r"[0-9]{1,16}(?:\.[0-9]{1,12})?")
+        price = field("ft_ccld_unpr3", r"[0-9]{1,16}(?:\.[0-9]{1,12})?")
+        if qty and any(c in "123456789" for c in qty):
+            filled += 1
+        if ticker and date and side and qty and price and any(c in "123456789" for c in qty) and len(items) < 10:
+            items.append({"date": date, "ticker": ticker, "side": side, "qty": qty, "price": price})
+    return {"start": start.isoformat(), "end": today.isoformat(), "rows": len(rows),
+            "positive_qty_rows": filled, "fields": sorted(fields),
+            "context_present": bool(str(result.get("ctx_area_nk200") or "").strip() or
+                                    str(result.get("ctx_area_fk200") or "").strip()),
+            "preview": items}
+
 
 def run():
     key = os.getenv("KIS_APP_KEY", "").strip()
@@ -61,6 +91,10 @@ def run():
             print("QUERY_RESPONSE_SCHEMA_UNCONFIRMED")
             return 5
         print("QUERY_ACCEPTED: response received; account and returned trades not independently verified")
+        summary = summarize_rows(result["output"], result, start, today)
+        if "--private-preview" not in sys.argv:
+            summary.pop("preview", None)
+        print("SUMMARY_JSON " + json.dumps(summary, ensure_ascii=True))
         return 0
     except urllib.error.HTTPError as error:
         print(stage + "_HTTP_ERROR", error.code)
