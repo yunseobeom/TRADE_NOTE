@@ -12,12 +12,12 @@ from html import escape
 
 LOCK = threading.Lock()
 last_attempt = 0.0
-FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.8)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
+FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.9)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
 
 def render_result(status, summary):
     def e(value):
         return escape(str(value))
-    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.8</p>"""
+    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.9</p>"""
     html = head + "<pre>" + e(status) + "</pre>"
     if "QUERY_ACCEPTED" in status.splitlines() and isinstance(summary, dict) and "rows" in summary:
         html += "<p>조회 기간: " + e(summary.get("start")) + " ~ " + e(summary.get("end")) + "</p>"
@@ -147,11 +147,11 @@ def compare_readonly_queries():
                     INQR_DVSN_CD="02", OVRS_EXCG_CD="NASD", PRDT_TYPE_CD="",
                     CTX_AREA_FK200="", CTX_AREA_NK200="")
     tests = [
-        ("reservation_filter_02_nasdaq", "order-resv-list", "TTTT3039R", reserved, "output"),
-        ("reservation_filter_00_nasdaq", "order-resv-list", "TTTT3039R", dict(reserved, INQR_DVSN_CD="00"), "output"),
-        ("reservation_filter_02_nyse", "order-resv-list", "TTTT3039R", dict(reserved, OVRS_EXCG_CD="NYSE"), "output"),
-        ("ministock_present_summary", "inquire-present-balance", "CTRP6504R", present, "output1"),
-        ("ministock_settlement_summary", "inquire-paymt-stdr-balance", "CTRP6010R", settlement, "output1"),
+        ("reservation_one_day", "order-resv-list", "TTTT3039R", dict(reserved, INQR_STRT_DT=(today-dt.timedelta(days=1)).strftime("%Y%m%d"), INQR_END_DT=(today-dt.timedelta(days=1)).strftime("%Y%m%d")), "output"),
+        ("reservation_seven_days", "order-resv-list", "TTTT3039R", dict(reserved, INQR_STRT_DT=(today-dt.timedelta(days=7)).strftime("%Y%m%d"), INQR_END_DT=(today-dt.timedelta(days=1)).strftime("%Y%m%d")), "output"),
+        ("settlement_yesterday_summary", "inquire-paymt-stdr-balance", "CTRP6010R", dict(settlement, BASS_DT=(today-dt.timedelta(days=1)).strftime("%Y%m%d")), "output1"),
+        ("settlement_week_ago_summary", "inquire-paymt-stdr-balance", "CTRP6010R", dict(settlement, BASS_DT=(today-dt.timedelta(days=7)).strftime("%Y%m%d")), "output1"),
+        ("settlement_two_weeks_ago_summary", "inquire-paymt-stdr-balance", "CTRP6010R", dict(settlement, BASS_DT=(today-dt.timedelta(days=14)).strftime("%Y%m%d")), "output1"),
     ]
     outcomes = []
     for label, endpoint, tr_id, params, field in tests:
@@ -164,6 +164,20 @@ def compare_readonly_queries():
             code = str(data.get("msg_cd") or "")
             if re.fullmatch(r"[A-Z]{2,6}[0-9]{2,8}", code):
                 outcome["code"] = code
+            # Error diagnostics are derived from fixed terms only; never log raw messages.
+            msg = str(data.get("msg1") or "").replace(" ", "")
+            groups = {
+                "DATE_RANGE": ("조회기간", "조회일자", "시작일", "종료일", "기간초과", "일자"),
+                "MARKET": ("거래소", "거래시장", "국가코드"),
+                "SERVICE_REGISTRATION": ("거래신청", "서비스신청", "해외증권", "미신청", "등록"),
+                "ACCOUNT_OR_PERMISSION": ("계좌", "권한", "접근", "거래불가"),
+                "PRODUCT_TYPE": ("상품유형", "상품코드", "상품구분"),
+                "INPUT_VALUE": ("입력", "필수", "파라미터", "구분코드"),
+                "NO_DATA": ("내역없", "데이터없", "조회자료없", "조회내역이없"),
+                "RESERVATION": ("예약주문", "예약매매"),
+            }
+            if outcome["status"] == "REJECTED":
+                outcome["error_categories"] = [name for name, terms in groups.items() if any(term in msg for term in terms)]
             if outcome["status"] == "ACCEPTED":
                 rows = data.get(field)
                 outcome["rows"] = len(rows) if isinstance(rows, list) else None
