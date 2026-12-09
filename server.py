@@ -12,12 +12,12 @@ from html import escape
 
 LOCK = threading.Lock()
 last_attempt = 0.0
-FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.9)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
+FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.2.0)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
 
 def render_result(status, summary):
     def e(value):
         return escape(str(value))
-    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.9</p>"""
+    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.2.0</p>"""
     html = head + "<pre>" + e(status) + "</pre>"
     if "QUERY_ACCEPTED" in status.splitlines() and isinstance(summary, dict) and "rows" in summary:
         html += "<p>조회 기간: " + e(summary.get("start")) + " ~ " + e(summary.get("end")) + "</p>"
@@ -123,35 +123,18 @@ def compare_readonly_queries():
         return {"auth": "FAILED", "tests": []}
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
     common = {"CANO": account, "ACNT_PRDT_CD": product}
-    order = dict(common, PDNO="%", ORD_STRT_DT=(today-dt.timedelta(days=29)).strftime("%Y%m%d"),
-                 ORD_END_DT=today.strftime("%Y%m%d"), SLL_BUY_DVSN="00", CCLD_NCCS_DVSN="00",
-                 OVRS_EXCG_CD="%", SORT_SQN="DS", ORD_DT="", ORD_GNO_BRNO="", ODNO="",
-                 CTX_AREA_NK200="", CTX_AREA_FK200="")
-    path = "/uapi/overseas-stock/v1/trading/"
-    period = dict(common, OVRS_EXCG_CD="", PDNO="", INQR_STRT_DT=order["ORD_STRT_DT"],
-                  INQR_END_DT=order["ORD_END_DT"], WCRC_FRCR_DVSN_CD="01",
-                  CTX_AREA_FK100="", CTX_AREA_NK100="", CTX_AREA_FK200="", CTX_AREA_NK200="")
-    present = dict(common, WCRC_FRCR_DVSN_CD="02", NATN_CD="000", TR_MKET_CD="00", INQR_DVSN_CD="00")
-    # Parameter names verified against koreainvestment/open-trading-api examples_llm.
-    period = dict(common, ERLM_STRT_DT=order["ORD_STRT_DT"], ERLM_END_DT=order["ORD_END_DT"],
-                  OVRS_EXCG_CD="NAS", PDNO="", SLL_BUY_DVSN_CD="00", LOAN_DVSN_CD="",
-                  CTX_AREA_FK100="", CTX_AREA_NK100="")
-    present = dict(common, WCRC_FRCR_DVSN_CD="01", NATN_CD="000", TR_MKET_CD="00", INQR_DVSN_CD="02")
-    settlement = dict(common, BASS_DT=today.strftime("%Y%m%d"), WCRC_FRCR_DVSN_CD="01", INQR_DVSN_CD="02")
-    profit = dict(common, OVRS_EXCG_CD="NASD", NATN_CD="", CRCY_CD="USD", PDNO="",
-                  INQR_STRT_DT=order["ORD_STRT_DT"], INQR_END_DT=order["ORD_END_DT"],
-                  WCRC_FRCR_DVSN_CD="02", CTX_AREA_FK200="", CTX_AREA_NK200="")
-    # KIS order_resv_list documents 02 as ministock, but its chk example
-    # describes it differently. Compare both documented filters without assuming fills.
-    reserved = dict(common, INQR_STRT_DT=order["ORD_STRT_DT"], INQR_END_DT=order["ORD_END_DT"],
-                    INQR_DVSN_CD="02", OVRS_EXCG_CD="NASD", PRDT_TYPE_CD="",
-                    CTX_AREA_FK200="", CTX_AREA_NK200="")
+    dates = dict(INQR_STRT_DT=(today-dt.timedelta(days=29)).strftime("%Y%m%d"), INQR_END_DT=today.strftime("%Y%m%d"))
+    cursor = dict(CTX_AREA_FK100="", CTX_AREA_NK100="")
+    order = dict(common, **dates, **cursor, SLL_BUY_DVSN_CD="00", PDNO="", CCLD_DVSN="01",
+                 INQR_DVSN="00", INQR_DVSN_3="00", ORD_GNO_BRNO="", ODNO="", INQR_DVSN_1="", EXCG_ID_DVSN_CD="ALL")
+    balance = dict(common, **cursor, AFHR_FLPR_YN="N", OFL_YN="", INQR_DVSN="02", UNPR_DVSN="01",
+                   FUND_STTL_ICLD_YN="N", FNCG_AMT_AUTO_RDPT_YN="N", PRCS_DVSN="00")
+    profit = dict(common, **dates, **cursor, SORT_DVSN="02", CBLC_DVSN="00", PDNO="")
+    path = "/uapi/domestic-stock/v1/trading/"
     tests = [
-        ("reservation_one_day", "order-resv-list", "TTTT3039R", dict(reserved, INQR_STRT_DT=(today-dt.timedelta(days=1)).strftime("%Y%m%d"), INQR_END_DT=(today-dt.timedelta(days=1)).strftime("%Y%m%d")), "output"),
-        ("reservation_seven_days", "order-resv-list", "TTTT3039R", dict(reserved, INQR_STRT_DT=(today-dt.timedelta(days=7)).strftime("%Y%m%d"), INQR_END_DT=(today-dt.timedelta(days=1)).strftime("%Y%m%d")), "output"),
-        ("settlement_yesterday_summary", "inquire-paymt-stdr-balance", "CTRP6010R", dict(settlement, BASS_DT=(today-dt.timedelta(days=1)).strftime("%Y%m%d")), "output1"),
-        ("settlement_week_ago_summary", "inquire-paymt-stdr-balance", "CTRP6010R", dict(settlement, BASS_DT=(today-dt.timedelta(days=7)).strftime("%Y%m%d")), "output1"),
-        ("settlement_two_weeks_ago_summary", "inquire-paymt-stdr-balance", "CTRP6010R", dict(settlement, BASS_DT=(today-dt.timedelta(days=14)).strftime("%Y%m%d")), "output1"),
+        ("kr_fills_all", "inquire-daily-ccld", "TTTC0081R", order, "output1"),
+        ("kr_holdings", "inquire-balance", "TTTC8434R", balance, "output1"),
+        ("kr_realized_profit", "inquire-period-trade-profit", "TTTC8715R", profit, "output1"),
     ]
     outcomes = []
     for label, endpoint, tr_id, params, field in tests:
@@ -183,6 +166,24 @@ def compare_readonly_queries():
                 outcome["rows"] = len(rows) if isinstance(rows, list) else None
                 outcome["list_counts"] = {name: len(data[name]) for name in ("output", "output1", "output2", "output3") if isinstance(data.get(name), list)}
                 outcome["object_fields"] = [name for name in ("output", "output1", "output2", "output3") if isinstance(data.get(name), dict) and data[name]]
+                if label in ("kr_fills_all", "kr_holdings") and isinstance(rows, list):
+                    from decimal import Decimal, InvalidOperation
+                    qty_field = "tot_ccld_qty" if label == "kr_fills_all" else "hldg_qty"
+                    positive = 0
+                    buy = 0
+                    sell = 0
+                    for row in rows:
+                        try:
+                            if isinstance(row, dict) and Decimal(str(row.get(qty_field, "0"))) > 0:
+                                positive += 1
+                                buy += int(row.get("sll_buy_dvsn_cd") == "02")
+                                sell += int(row.get("sll_buy_dvsn_cd") == "01")
+                        except (InvalidOperation, ValueError):
+                            pass
+                    outcome["positive_quantity_rows"] = positive
+                    if label == "kr_fills_all":
+                        outcome["buy_rows"] = buy
+                        outcome["sell_rows"] = sell
                 # No values are returned to logs: only whether recognized summary fields are populated.
                 if label.endswith("_summary"):
                     from decimal import Decimal, InvalidOperation
