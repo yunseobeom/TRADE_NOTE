@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -285,7 +285,7 @@ def report_json(data):
         raise TypeError("unsupported type")
     return json.dumps(diagnostic_report(data),default=serialize,ensure_ascii=False,indent=2,allow_nan=False)
 
-def render(data, month=None, selected=None, view="calendar", refresh_status=None):
+def render(data, month=None, selected=None, view="calendar", refresh_status=None, csrf=""):
     start,end=data["start"],data["end"]
     ok=data["ok"]
     if view not in ("calendar","holdings","settings"): view="calendar"
@@ -315,7 +315,7 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
         value="/app?view="+v+"&month="+mon
         if day is not None: value+="&day="+day.isoformat()
         return e(value)
-    body='<div class="row"><small><span class="statusdot '+('' if all(ok.values()) else 'partial')+'"></span>'+('조회 정상' if all(ok.values()) else '일부 조회 미완료')+' · '+e(data["stamp"].strftime("%m/%d %H:%M:%S"))+'</small><form method="post" action="/refresh" class="refreshform"><input type="hidden" name="view" value="'+e(view)+'"><input type="hidden" name="month" value="'+e(month)+'"><input type="hidden" name="day" value="'+e(chosen.isoformat())+'"><button class="btn light compact" type="submit">↻ 새로고침</button></form></div>'
+    body='<div class="row"><small><span class="statusdot '+('' if all(ok.values()) else 'partial')+'"></span>'+('조회 정상' if all(ok.values()) else '일부 조회 미완료')+' · '+e(data["stamp"].strftime("%m/%d %H:%M:%S"))+'</small><form method="post" action="/refresh" class="refreshform"><input type="hidden" name="csrf" value="'+e(csrf)+'"><input type="hidden" name="view" value="'+e(view)+'"><input type="hidden" name="month" value="'+e(month)+'"><input type="hidden" name="day" value="'+e(chosen.isoformat())+'"><button class="btn light compact" type="submit">↻ 새로고침</button></form></div>'
     messages={"fresh":"증권사 최신 데이터 조회 완료","cooldown":"방금 조회한 데이터입니다. 10초 후 다시 조회할 수 있습니다.","stale":"새 조회에 실패했습니다. 마지막 정상 조회 데이터를 표시합니다.","partial":"재조회 완료. 일부 항목을 확인하지 못했습니다."}
     if refresh_status in messages:
         body+='<p role="status" class="'+("warn" if refresh_status in ("stale","partial") else "sub")+'">'+e(messages[refresh_status])+'</p>'
@@ -386,6 +386,12 @@ def valid_session(cookie_header):
     except Exception:
         return None
 
+def refresh_csrf(token):
+    return hmac.new(token.encode("ascii"),b"TRADE_NOTE_REFRESH_V1","sha256").hexdigest()
+
+def valid_refresh_csrf(token,value):
+    return bool(token and isinstance(value,str) and len(value)==64 and hmac.compare_digest(refresh_csrf(token).encode("ascii"),value.encode("utf-8")))
+
 def create_session():
     with SESSION_LOCK:
         now=time.monotonic()
@@ -437,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200,login_page());return
         try:
             query=parse_qs(urlsplit(self.path).query)
-            self.reply(200,render(snapshot(),query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0]))
+            self.reply(200,render(snapshot(),query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],csrf=refresh_csrf(token)))
         except Exception:
             self.reply(503,shell('<section><p>조회 실패. 잠시 후 다시 조회하세요.</p><a href="/app">다시 조회</a></section>'))
     def do_POST(self):
@@ -447,18 +453,18 @@ class Handler(BaseHTTPRequestHandler):
             token=valid_session(self.headers.get("Cookie"))
             if not token:
                 self.reply(303,location="/");return
-            # SameSite=Strict session cookie and same-origin form submission only.
-            origin=self.headers.get("Origin")
-            if origin and origin!="https://trade-note.onrender.com":
-                self.reply(403,"Forbidden",mime="text/plain");return
+            # A session-bound CSRF token works even when privacy browsers send Origin: null.
+            # Keep the existing Secure, HttpOnly, SameSite=Strict cookie.
             try: n=int(self.headers.get("Content-Length","0"))
             except ValueError: n=0
             if not 0<n<=2048:
                 self.reply(400,"Invalid request",mime="text/plain");return
             query=parse_qs(self.rfile.read(n).decode("utf-8",errors="replace"))
+            if not valid_refresh_csrf(token,query.get("csrf",[""])[0]):
+                self.reply(403,shell('<section><h2>화면을 다시 열어 주세요</h2><p>이전 화면의 보안 인증이 만료되었습니다.</p><a class="btn" href="/app">TRADE NOTE 다시 열기</a></section>'));return
             try:
                 data,status=refresh_snapshot()
-                self.reply(200,render(data,query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],status))
+                self.reply(200,render(data,query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],status,csrf=refresh_csrf(token)))
             except Exception:
                 self.reply(503,shell('<section><p>새로고침 실패. 다시 시도하세요.</p><a href="/app">돌아가기</a></section>'))
             return
@@ -480,6 +486,33 @@ class Handler(BaseHTTPRequestHandler):
         token=create_session()
         self.reply(303,cookie="tn_session="+token+"; Max-Age=43200; Path=/; Secure; HttpOnly; SameSite=Strict",location="/app")
 
+def test_refresh_http():
+    # Exercise the actual handler through its loopback HTTP listener; no secrets or payloads are logged.
+    import http.client
+    from urllib.parse import urlencode
+    token=create_session()
+    csrf=refresh_csrf(token)
+    def post(value,origin,authenticated=True):
+        headers={"Content-Type":"application/x-www-form-urlencoded","Origin":origin}
+        if authenticated: headers["Cookie"]="tn_session="+token
+        connection=http.client.HTTPConnection("127.0.0.1",int(os.getenv("PORT","10000")),timeout=60)
+        try:
+            connection.request("POST","/refresh",urlencode({"csrf":value,"view":"holdings"}),headers)
+            response=connection.getresponse()
+            body=response.read().decode("utf-8")
+            return response.status,body
+        finally:
+            connection.close()
+    try:
+        # Validate the browser-style null Origin as well as a forged request.
+        status,body=post(csrf,"null")
+        assert status==200 and "보유 종목" in body and ('name="csrf" value="'+csrf+'"') in body
+        assert post("bad","https://invalid.example")[0]==403
+        assert post(csrf,"null",False)[0]==303
+        return True
+    finally:
+        with SESSION_LOCK: SESSIONS.pop(token,None)
+
 def startup_check():
     try:
         deadline=dt.datetime.fromisoformat(os.getenv("TRADE_NOTE_DIAG_RUN_UNTIL",""))
@@ -498,10 +531,11 @@ def startup_check():
         assert "보유 종목" in render(data,view="holdings")
         assert "JSON 검증 파일 저장" in render(data,view="settings")
         assert "월" in render(data,month=data["start"].strftime("%Y-%m"))
+        assert test_refresh_http()
         exported=json.loads(report_json(data))
         assert exported["counts"]["trades"]==len(data["trades"])
         assert "ticker" not in exported["trades"][0] if exported["trades"] else True
-        print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000,"refresh_form_ok":True,"refresh_result":refresh_result,"refresh_repeat_result":repeat_result,"report_ok":exported["schema"]=="trade-note-diagnostic-2","report_daily_matches":sum(row["matches"] is True for row in exported["daily"]),"report_daily_differences":sum(row["matches"] is False for row in exported["daily"]),"all_item_rows":len(exported["all_profit_rows"]),"all_item_matches":sum(row["all_items_match"] is True for row in exported["daily"]),"all_item_differences":sum(row["all_items_match"] is False for row in exported["daily"]),"buy_fee_only_days":sum(row["non_sale_fee_only_match"] for row in exported["daily"])}),flush=True)
+        print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000,"refresh_form_ok":True,"refresh_http_null_origin_ok":True,"csrf_rejection_ok":True,"refresh_result":refresh_result,"refresh_repeat_result":repeat_result,"report_ok":exported["schema"]=="trade-note-diagnostic-2","report_daily_matches":sum(row["matches"] is True for row in exported["daily"]),"report_daily_differences":sum(row["matches"] is False for row in exported["daily"]),"all_item_rows":len(exported["all_profit_rows"]),"all_item_matches":sum(row["all_items_match"] is True for row in exported["daily"]),"all_item_differences":sum(row["all_items_match"] is False for row in exported["daily"]),"buy_fee_only_days":sum(row["non_sale_fee_only_match"] for row in exported["daily"])}),flush=True)
     except Exception:
         print("TRADE_NOTE_APP_CHECK FAILED",flush=True)
 
