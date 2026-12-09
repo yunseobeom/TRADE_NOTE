@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -25,12 +25,12 @@ CACHE_TIME = 0.0
 TOKEN = None
 TOKEN_UNTIL = 0.0
 LAST_LOGIN = 0.0
-CSS = """*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#182b3d;font:15px system-ui,-apple-system,sans-serif}main{max-width:760px;margin:auto;padding:20px 12px 50px}h1{font-size:24px;letter-spacing:1px;margin:0}h2{font-size:18px;margin:0 0 12px}h3{font-size:15px}p{line-height:1.55}.sub,small{font-size:12px;color:#607185}section{border:1px solid #e1e7ed;background:#fff;border-radius:17px;margin:14px 0;padding:16px}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.day{min-height:64px;background:#f5f7fa;border-radius:7px;display:flex;flex-direction:column;align-items:center;padding:5px 1px;text-decoration:none;color:inherit;gap:4px;overflow-wrap:anywhere;min-width:0}.day small{font-size:10px;text-align:center}.dow{text-align:center;font-size:12px;padding:7px 0}.sun,.loss{color:#c23d45}.sat{color:#2365c0}.gain{color:#087653}.muted{opacity:.42}.amount{font-size:25px;font-weight:750}.line{padding:10px 0;border-bottom:1px solid #e7ebf0}.line:last-child{border:0}.warn{color:#97531c;font-size:13px}a{color:#235575}button,.btn,input{font:inherit;padding:12px;border:1px solid #ccd7e0;border-radius:10px;background:white;color:#182b3d}button,.btn{background:#193b52;color:white;text-decoration:none;cursor:pointer}input{width:100%;margin:8px 0 12px}footer{color:#657489;font-size:12px;line-height:1.7}"""
+CSS = """:root{color-scheme:light;--bg:#f4f6fa;--ink:#17263a;--sub:#63748b;--line:#e4e9f0;--blue:#254b83;--gain:#087d59;--loss:#c13748}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;-webkit-text-size-adjust:100%}main{max-width:620px;margin:auto;padding:16px 14px calc(28px + env(safe-area-inset-bottom))}h1{font-size:21px;letter-spacing:1.6px;margin:0;font-weight:850}h2{font-size:17px;margin:0;font-weight:750}h3{font-size:15px;margin:0}p{line-height:1.55}.sub,small{font-size:12px;color:var(--sub)}section{border:1px solid var(--line);background:#fff;border-radius:20px;margin:12px 0;padding:15px;box-shadow:0 4px 18px #21395706}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.top{margin-bottom:14px}.brand{display:flex;align-items:center;gap:10px}.mark{width:37px;height:37px;border-radius:12px;background:#1b3656;color:white;display:grid;place-items:center;font-size:23px;font-weight:800}.hero{background:#19334f;color:white;border:0;padding:19px 18px}.hero small,.hero .sub{color:#c3d2e4}.hero .amount{font-size:35px;font-weight:800;letter-spacing:-1.6px;margin:7px 0 15px}.hero .gain{color:#81e7ba}.hero .loss{color:#ffabb2}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;border-top:1px solid #ffffff24;padding-top:13px}.metric b{display:block;font-size:19px;margin-top:3px;font-variant-numeric:tabular-nums}.tabs{display:flex;border:1px solid var(--line);padding:4px;background:white;border-radius:13px;gap:4px;margin:12px 0}.tabs a{flex:1;text-align:center;padding:11px 3px;text-decoration:none;color:var(--sub);font-weight:650;font-size:13px;border-radius:9px}.tabs .active{background:#e8eef8;color:#234c85}.monthnav{display:grid;grid-template-columns:38px 1fr 38px;align-items:center;text-align:center;gap:8px;margin-bottom:12px}.arrow{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--line);border-radius:11px;text-decoration:none;color:var(--blue);font-size:23px}.arrow.off{opacity:.3}.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.day{min-height:60px;background:#f6f8fb;border:1px solid transparent;border-radius:9px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:6px 1px;text-decoration:none;color:inherit;gap:3px;min-width:0;font-variant-numeric:tabular-nums}.day small{font-size:10px;line-height:1.18;text-align:center;letter-spacing:-.4px;overflow-wrap:anywhere;max-width:100%}.day .pnl{font-weight:750}.day .count{font-size:9px;color:#6b7b90}.day.chosen{border-color:#315f9c;box-shadow:inset 0 0 0 1px #315f9c}.day.today>span:first-child{font-weight:850;text-decoration:underline;text-underline-offset:3px}.day.up{background:#ecf8f2}.day.down{background:#fff1f2}.dow{text-align:center;font-size:11px;font-weight:600;padding:6px 0;color:var(--sub)}.sun,.loss{color:var(--loss)}.sat{color:#2866bd}.gain{color:var(--gain)}.muted{opacity:.33}.amount{font-size:26px;font-weight:780;font-variant-numeric:tabular-nums}.line{padding:11px 0;border-bottom:1px solid var(--line)}.line:last-child{border:0}.tag{display:inline-block;font-size:11px;font-weight:700;padding:3px 7px;border-radius:7px;background:#edf1f7;color:#526780}.buy{background:#fcebed;color:#b33142}.sell{background:#eaf1ff;color:#2d5a9b}.warn{color:#97531c;font-size:13px}.stockname{font-weight:700;overflow-wrap:anywhere;max-width:100%}.detailhead{padding-bottom:10px;border-bottom:1px solid var(--line)}.detailpnl{font-size:24px;font-weight:780}.meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:5px}.meta small{font-size:11px}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions a{flex:1;text-align:center;min-width:100px}.statusdot{display:inline-block;width:7px;height:7px;background:var(--gain);border-radius:50%;margin-right:5px}.statusdot.partial{background:#c88735}a{color:var(--blue)}button,.btn,input{font:inherit;padding:12px;border:1px solid #d5deea;border-radius:12px;background:white;color:var(--ink)}button,.btn{background:#19334f;color:white;text-decoration:none;cursor:pointer;font-weight:650}.btn.light{background:#fff;color:var(--blue)}.btn.compact{font-size:12px;padding:8px 11px}input{width:100%;margin:8px 0 12px;font-size:16px}footer{color:var(--sub);font-size:11px;line-height:1.7;padding:8px 3px}details summary{font-weight:650;cursor:pointer}.summaryline{margin:8px 0 0}a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid #487bbd;outline-offset:2px}@media(max-width:375px){main{padding:12px 8px}section{padding:12px}.day{min-height:55px}.day small{font-size:9px}.hero .amount{font-size:30px}}"""
 def e(value):
     return escape(str(value), quote=True)
 
 def shell(body):
-    return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><title>TRADE NOTE</title><style>'+CSS+'</style><main><h1>TRADE NOTE</h1><p class="sub">국내주식 실현손익 달력 · v'+VERSION+'</p>'+body+'</main></html>'
+    return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true">T</div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main></html>'
 
 def login_page(message=""):
     return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 실현손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 로그인 최대 12시간 유지 · Safari 암호 자동완성 사용 가능</small></section>')
@@ -266,59 +266,92 @@ def report_json(data):
         raise TypeError("unsupported type")
     return json.dumps(diagnostic_report(data),default=serialize,ensure_ascii=False,indent=2,allow_nan=False)
 
-def render(data):
+def render(data, month=None, selected=None, view="calendar"):
     start,end=data["start"],data["end"]
     ok=data["ok"]
-    body='<div class="row"><small>조회 기준 '+e(data["stamp"].strftime("%Y-%m-%d %H:%M KST"))+'</small><div><a class="btn" href="/app">새로고침</a> <a href="/logout">로그아웃</a></div></div>'
-    body+='<div class="row"><a class="btn" href="/report.json">JSON 검증 파일 저장</a><small>종목명·계좌정보 제외, 실제 손익 포함</small></div>'
-    body+='<p class="sub">최근 30일 '+e(start)+' ~ '+e(end)+' · 실제 증권사 조회 기준 · 최대 2분 캐시</p>'
+    if view not in ("calendar","holdings","settings"): view="calendar"
+    months=[]
+    cursor=start.replace(day=1)
+    while cursor<=end:
+        months.append(cursor.strftime("%Y-%m"))
+        cursor=(cursor.replace(day=28)+dt.timedelta(days=4)).replace(day=1)
+    if month not in months: month=months[-1]
+    y,m=map(int,month.split("-"))
+    def in_month(d): return d.year==y and d.month==m
+    ts=[t for t in data["trades"] if in_month(t["day"])]
+    ds=[v["pnl"] for d,v in data["daily"].items() if in_month(d)]
+    month_pnl=sum(ds,Decimal(0)) if ok["daily"] and ds else None
+    buys=sum(t["side"]=="02" for t in ts)
+    sells=sum(t["side"]=="01" for t in ts)
+    count=lambda n,complete: str(n) if complete else str(n)+"+"
+    dates=sorted({t["day"] for t in data["trades"]}|set(data["daily"])|{t["day"] for t in data["profits"]},reverse=True)
+    visible_dates=[d for d in dates if in_month(d)]
+    try:
+        chosen=dt.date.fromisoformat(selected) if selected else None
+    except (ValueError,TypeError):
+        chosen=None
+    if chosen is None or not in_month(chosen) or not start<=chosen<=end:
+        chosen=visible_dates[0] if visible_dates else min(end,dt.date(y,m,calendar.monthrange(y,m)[1]))
+    def url(v="calendar",mon=month,day=None):
+        value="/app?view="+v+"&month="+mon
+        if day is not None: value+="&day="+day.isoformat()
+        return e(value)
+    body='<div class="row"><small><span class="statusdot '+('' if all(ok.values()) else 'partial')+'"></span>'+('조회 정상' if all(ok.values()) else '일부 조회 미완료')+' · '+e(data["stamp"].strftime("%m/%d %H:%M"))+'</small><a class="btn light compact" href="'+url(view,month,chosen if view=="calendar" else None)+'">↻ 새로고침</a></div>'
+    body+='<nav class="tabs" aria-label="메뉴">'+''.join('<a class="'+('active' if view==key else '')+'" href="'+url(key)+'"'+(' aria-current="page"' if view==key else '')+'>'+label+'</a>' for key,label in (("calendar","손익 달력"),("holdings","보유 종목"),("settings","관리")))+'</nav>'
     if not all(ok.values()):
         labels={"trades":"체결","holdings":"보유잔고","profits":"종목별 손익","daily":"일별 손익"}
-        body+='<p class="warn">일부 조회가 불완전합니다: '+e(", ".join(labels[k] for k,v in ok.items() if not v))+'. 확인되지 않은 값은 확정 손익으로 표시하지 않습니다.</p>'
-    months=sorted({(start.year,start.month),(end.year,end.month)},reverse=True)
-    for y,m in months:
-        body+='<section><h2>'+str(y)+'년 '+str(m)+'월</h2>'
-        ds=[v["pnl"] for d,v in data["daily"].items() if (d.year,d.month)==(y,m)]
-        month_pnl=sum(ds,Decimal(0)) if ok["daily"] and ds else None
-        body+='<small>조회기간 내 실현손익 합계</small><div class="amount '+tone(month_pnl)+'">'+money(month_pnl,True)+'</div>'
-        body+='<div class="cal">'+''.join('<div class="dow '+("sun" if i==0 else "sat" if i==6 else "")+'">'+v+'</div>' for i,v in enumerate("일월화수목금토"))
+        body+='<p class="warn">일부 조회가 불완전합니다: '+e(", ".join(labels[k] for k,v in ok.items() if not v))+'. 확인되지 않은 값을 확정 손익으로 표시하지 않습니다.</p>'
+    if view=="calendar":
+        body+='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · 조회기간 내 실현손익</small><div class="amount '+tone(month_pnl)+'">'+money(month_pnl,True)+'</div><div class="metrics"><div class="metric"><small>매수</small><b>'+count(buys,ok["trades"])+'건</b></div><div class="metric"><small>매도</small><b>'+count(sells,ok["trades"])+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+count(len(ds),ok["daily"])+'일</b></div></div></section>'
+        ix=months.index(month)
+        body+='<section><div class="monthnav">'
+        body+=('<a class="arrow" aria-label="이전 달" href="'+url(mon=months[ix-1])+'">‹</a>' if ix>0 else '<span class="arrow off" aria-hidden="true">‹</span>')
+        body+='<h2>'+str(y)+'년 '+str(m)+'월</h2>'
+        body+=('<a class="arrow" aria-label="다음 달" href="'+url(mon=months[ix+1])+'">›</a>' if ix<len(months)-1 else '<span class="arrow off" aria-hidden="true">›</span>')
+        body+='</div><div class="cal">'+''.join('<div class="dow '+("sun" if i==0 else "sat" if i==6 else "")+'">'+v+'</div>' for i,v in enumerate("일월화수목금토"))
         for week in calendar.Calendar(firstweekday=6).monthdatescalendar(y,m):
             for d in week:
                 if d.month!=m:
                     body+='<div></div>'; continue
-                count=sum(t["day"]==d for t in data["trades"])
+                total=sum(t["day"]==d for t in ts)
                 pnl=data["daily"].get(d,{}).get("pnl") if ok["daily"] else None
                 color="sun" if d.weekday()==6 else "sat" if d.weekday()==5 else ""
-                body+='<a class="day '+("muted" if not start<=d<=end else "")+'" href="#d'+d.isoformat()+'"><span class="'+color+'">'+str(d.day)+'</span>'
-                if pnl is not None: body+='<small class="'+tone(pnl)+'">'+money(pnl,True)+'</small>'
-                if count: body+='<small>'+str(count)+'건</small>'
-                body+='</a>'
-        body+='</div></section>'
-    body+='<section><h2>날짜별 매매내역</h2>'
-    dates=sorted({t["day"] for t in data["trades"]}|set(data["daily"])|{t["day"] for t in data["profits"]},reverse=True)
-    if not dates: body+='<p class="sub">조회된 기록이 없습니다.</p>'
-    reconciled={row["date"]:row for row in diagnostic_report(data)["daily"]}
-    for d in dates:
-        day=data["daily"].get(d,{}) if ok["daily"] else {}
+                active=start<=d<=end
+                classes="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==end else "")+(" up" if pnl is not None and pnl>0 else " down" if pnl is not None and pnl<0 else "")
+                body+=('<a class="'+classes+'" href="'+url(day=d)+'"'+(' aria-current="date"' if d==chosen else '')+'>' if active else '<div class="'+classes+'">')+'<span class="'+color+'">'+str(d.day)+'</span>'
+                if pnl is not None: body+='<small class="pnl '+tone(pnl)+'">'+money(pnl,True)+'</small>'
+                if total: body+='<small class="count">'+count(total,ok["trades"])+'건</small>'
+                body+='</a>' if active else '</div>'
+        body+='</div><p class="sub summaryline">초록 수익 · 빨강 손실 · 날짜를 누르면 상세 내역 표시</p></section>'
+        day=data["daily"].get(chosen,{}) if ok["daily"] else {}
         p=day.get("pnl")
-        body+='<div class="line" id="d'+d.isoformat()+'"><div class="row"><strong>'+e(d)+'</strong><strong class="'+tone(p)+'">'+money(p,True)+' · '+rate(day.get("rate"))+'</strong></div>'
-        for t in sorted((t for t in data["trades"] if t["day"]==d),key=lambda t:t["t"]):
-            body+='<div class="row"><span>'+e(t["name"])+' · '+("매수" if t["side"]=="02" else "매도")+'</span><small>'+qty(t["q"])+'주 × '+money(t["p"])+'</small></div>'
-        audit=reconciled.get(d,{})
+        body+='<section id="detail"><div class="detailhead"><div class="row"><h2>'+e(chosen.strftime("%m월 %d일"))+' 매매 내역</h2><span class="tag">선택 날짜</span></div><div class="detailpnl '+tone(p)+'">'+money(p,True)+'</div><small>일별 실현손익 · '+rate(day.get("rate"))+'</small></div>'
+        entries=sorted((t for t in ts if t["day"]==chosen),key=lambda t:t["t"])
+        for t in entries:
+            buy=t["side"]=="02"
+            body+='<div class="line"><div class="row"><span class="stockname">'+e(t["name"])+'</span><span class="tag '+("buy" if buy else "sell")+'">'+("매수" if buy else "매도")+'</span></div><div class="meta"><small>'+qty(t["q"])+'주 × '+money(t["p"])+'</small><strong>'+money(t["q"]*t["p"])+'</strong></div></div>'
+        if not entries: body+='<p class="sub">선택 날짜에 조회된 체결내역이 없습니다.</p>'
+        audit=next((r for r in diagnostic_report(data)["daily"] if r["date"]==chosen),{})
         if audit.get("non_sale_fee_only_match"):
             body+='<p class="sub">당일 매수 수수료 '+money(audit["non_sale_fee"])+' · 일별 손익에 반영됨</p>'
         elif audit.get("all_items_match") and audit.get("non_sale_pnl") not in (None,Decimal(0)):
             body+='<p class="sub">매도 외 종목 손익 '+money(audit["non_sale_pnl"],True)+' · 일별 손익에 반영됨</p>'
         elif audit.get("all_item_difference") not in (None,Decimal(0)):
             body+='<p class="warn">증권사 일별 손익과 종목별 합계 차이 '+money(audit["all_item_difference"],True)+' (확인 필요)</p>'
-        for t in (t for t in data["profits"] if t["day"]==d):
-            body+='<p><strong>'+e(t["name"])+' 실현손익</strong> <span class="'+tone(t["pnl"])+'">'+money(t["pnl"],True)+' · '+rate(t["rate"])+'</span><br><small>매입단가 '+money(t["avg"])+' → 매도가 '+money(t["sell"])+' · '+qty(t["q"])+'주</small></p>'
-        body+='</div>'
-    body+='</section><section><h2>보유 종목</h2>'
-    if not data["holdings"]: body+='<p class="sub">조회된 보유 종목이 없습니다.</p>'
-    for h in data["holdings"]:
-        body+='<div class="line"><div class="row"><strong>'+e(h["name"])+'</strong><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+' · '+rate(h["rate"])+'</strong></div><small>'+qty(h["q"])+'주 · 평균 매입가 '+money(h["avg"])+' · 현재가 '+money(h["current"])+'</small></div>'
-    body+='</section><footer>실현손익과 수익률은 증권사 제공값이며 평가손익과 구분합니다. 월간 합계는 최근 30일 조회 범위에 한정됩니다. 거래내역은 주문별 누적 체결행이며 개별 체결 횟수와 다를 수 있습니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 앱 진입 시 조회하고 최대 2분 캐시합니다. 백그라운드 예약 조회는 아직 제공하지 않습니다. 비밀번호·거래내역을 브라우저 저장소 또는 파일에 저장하지 않습니다.</footer>'
+        for t in (t for t in data["profits"] if t["day"]==chosen):
+            body+='<div class="line"><div class="row"><strong>'+e(t["name"])+' 실현손익</strong><strong class="'+tone(t["pnl"])+'">'+money(t["pnl"],True)+'</strong></div><small>매입 '+money(t["avg"])+' → 매도 '+money(t["sell"])+' · '+qty(t["q"])+'주 · '+rate(t["rate"])+'</small></div>'
+        body+='</section>'
+    elif view=="holdings":
+        hs=data["holdings"]
+        total=sum((h["pnl"] for h in hs),Decimal(0)) if ok["holdings"] and hs and all(h["pnl"] is not None for h in hs) else None
+        body+='<section class="hero"><small>현재 보유종목 평가손익 합계</small><div class="amount '+tone(total)+'">'+money(total,True)+'</div><small>보유잔고 '+count(len(hs),ok["holdings"])+'건 · 미실현손익</small></section><section><div class="row"><h2>보유 종목</h2><span class="tag">'+count(len(hs),ok["holdings"])+'건</span></div>'
+        if not hs: body+='<p class="sub">조회된 보유종목이 없습니다.</p>'
+        for h in hs:
+            body+='<div class="line"><div class="row"><strong class="stockname">'+e(h["name"])+'</strong><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+'</strong></div><div class="row"><small>'+qty(h["q"])+'주 · 평균 '+money(h["avg"])+' · 현재 '+money(h["current"])+'</small><strong class="'+tone(h["pnl"])+'">'+rate(h["rate"])+'</strong></div></div>'
+        body+='</section>'
+    else:
+        body+='<section><h2>데이터 관리</h2><p class="sub">조회 기간: '+e(start)+' ~ '+e(end)+'<br>최대 2분 캐시 · 읽기 전용</p><div class="actions"><a class="btn" href="/report.json">JSON 검증 파일 저장</a><a class="btn light" href="/logout">로그아웃</a></div><p class="sub">JSON에 계좌번호와 종목명은 포함하지 않습니다. 실제 거래 금액은 포함됩니다.</p></section>'
+    body+='<footer>최근 30일 조회 범위: '+e(start)+' ~ '+e(end)+'. 월간 손익은 해당 범위 내 증권사 제공값이며 평가손익과 구분합니다. 건수는 주문별 누적 체결행 기준입니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 자동 조회는 앱 진입 시 실행되며 장기 저장 및 백그라운드 예약 조회는 아직 제공하지 않습니다.</footer>'
     return shell(body)
 
 def valid_session(cookie_header):
@@ -381,7 +414,8 @@ class Handler(BaseHTTPRequestHandler):
         if not token:
             self.reply(200,login_page());return
         try:
-            self.reply(200,render(snapshot()))
+            query=parse_qs(urlsplit(self.path).query)
+            self.reply(200,render(snapshot(),query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0]))
         except Exception:
             self.reply(503,shell('<section><p>조회 실패. 잠시 후 다시 조회하세요.</p><a href="/app">다시 조회</a></section>'))
     def do_POST(self):
@@ -414,6 +448,10 @@ def startup_check():
     try:
         data=snapshot()
         html=render(data)
+        assert "손익 달력" in html and "선택 날짜" in html
+        assert "보유 종목" in render(data,view="holdings")
+        assert "JSON 검증 파일 저장" in render(data,view="settings")
+        assert "월" in render(data,month=data["start"].strftime("%Y-%m"))
         exported=json.loads(report_json(data))
         assert exported["counts"]["trades"]==len(data["trades"])
         assert "ticker" not in exported["trades"][0] if exported["trades"] else True
