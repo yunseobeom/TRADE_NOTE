@@ -12,19 +12,24 @@ from html import escape
 
 LOCK = threading.Lock()
 last_attempt = 0.0
-FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.2)</p><p>비밀번호 인증 후 최근 7일 조회 건수와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
+FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.3)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
 
 def render_result(status, summary):
     def e(value):
         return escape(str(value))
-    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.2</p>"""
+    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.3</p>"""
     html = head + "<pre>" + e(status) + "</pre>"
     if "QUERY_ACCEPTED" in status.splitlines() and isinstance(summary, dict) and "rows" in summary:
         html += "<p>조회 기간: " + e(summary.get("start")) + " ~ " + e(summary.get("end")) + "</p>"
-        html += "<h2>응답 첫 페이지 " + e(summary.get("rows")) + "건</h2>"
+        html += "<h2>조회된 응답 행 " + e(summary.get("rows")) + "건</h2>"
         html += "<p>체결수량 양수인 후보: " + e(summary.get("positive_qty_rows")) + "건</p>"
         html += "<p>인식된 후보 필드: " + e(", ".join(summary.get("fields", []))) + "</p>"
         html += "<p>연속조회 컨텍스트: " + ("있음" if summary.get("context_present") else "없음") + " (전체 건수는 아직 확정하지 않음)</p>"
+        html += "<p>페이지별 응답 (행 수 / 연속조회 헤더):</p><ul>"
+        for i, page in enumerate(summary.get("pages", []), 1):
+            html += "<li>" + e(i) + "페이지: " + e(page.get("rows")) + "건 / " + e(page.get("flag")) + "</li>"
+        html += "</ul><p>조회 종료 사유: " + e(summary.get("stop", "UNKNOWN")) + "</p>"
+        html += "<p>헤더 F/M을 연속조회 후보 신호로 사용합니다. 컨텍스트 값 존재만으로 다음 페이지가 있다고 판단하지 않습니다. API 세부 규격은 공식 확인 전입니다.</p>"
         preview = summary.get("preview", [])
         if preview:
             html += "<h2>본인 확인용 후보 내역 (최대 10건)</h2><p>주문일 및 API 후보 필드 기준. 미니스탁 실제 내역과 대조하세요. 통화·수수료 및 필드 의미는 검증 전입니다.</p>"
