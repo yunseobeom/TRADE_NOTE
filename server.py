@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -243,7 +243,7 @@ def snapshot(month=None):
         old=MONTH_CACHE.get(month)
         # Past months are fetched on demand; keep a successful result for up to 6h.
         ttl=120 if month==available_months()[-1] else 21600
-        if old is not None and now-old[1]<(ttl if all(old[0]["ok"].values()) else 30):
+        if old is not None and now-old[1]<(ttl if (all(old[0]["ok"].values()) or (month!=available_months()[-1] and all(old[0]["ok"].get(k) for k in ("trades","profits","holdings")))) else 30):
             return old[0]
         fresh=load_snapshot(month)
         MONTH_CACHE[month]=(fresh,time.monotonic())
@@ -268,6 +268,31 @@ def refresh_snapshot(month=None):
         MONTH_CACHE[month]=(fresh,time.monotonic())
         return fresh,"fresh" if all(fresh["ok"].values()) else "partial"
 
+def displayed_profit(data):
+    """Prefer broker daily results. Never present an unverified fallback as a reconciled total."""
+    if data["ok"]["daily"]:
+        values={d:dict(v,source="broker_daily") for d,v in data["daily"].items()}
+        return dict(values=values,total=sum((v["pnl"] for v in values.values()),Decimal(0)),source="broker_daily",coverage=None)
+    if not data["ok"]["profits"]:
+        return dict(values={},total=None,source="unavailable",coverage=False)
+    values={}
+    for row in data["all_profit_rows"]:
+        day=row["day"]
+        entry=values.setdefault(day,dict(pnl=Decimal(0),rate=None,source="item_sum_unreconciled"))
+        entry["pnl"]+=row["pnl"]
+    actual={}
+    reported={}
+    for t in data["trades"]:
+        if t["side"]=="01":
+            k=(t["day"],t["ticker"])
+            actual[k]=actual.get(k,Decimal(0))+t["q"]
+    for p in data["profits"]:
+        k=(p["day"],p["ticker"])
+        reported[k]=reported.get(k,Decimal(0))+p["q"]
+    coverage=bool(data["ok"]["trades"] and all(t["day"] in values for t in data["trades"]) and actual==reported)
+    total=sum((v["pnl"] for v in values.values()),Decimal(0)) if values or coverage else None
+    return dict(values=values,total=total,source="item_sum_unreconciled",coverage=coverage)
+
 def diagnostic_report(data):
     """Reviewable snapshot; no account identifiers, credentials, or stock names/codes."""
     aliases = {}
@@ -281,6 +306,7 @@ def diagnostic_report(data):
     profits = [normalize(t) for t in data["profits"]]
     all_items = [normalize(t) for t in data["all_profit_rows"]]
     dates = sorted({t["day"] for t in trades} | set(data["daily"]) | {p["day"] for p in all_items})
+    shown=displayed_profit(data)
     per_day = []
     for day in dates:
         ts = [t for t in trades if t["day"] == day]
@@ -298,7 +324,8 @@ def diagnostic_report(data):
         non_sale_fee = total_field(non_sales,"fee")
         non_sale_pnl = total_field(non_sales,"pnl")
         fee_only_match = bool(non_sales) and non_sale_fee is not None and non_sale_pnl == -non_sale_fee and all_delta == 0 and all(p.get("buy_qty") is not None and p["buy_qty"]>0 for p in non_sales)
-        per_day.append(dict(date=day, buys=sum(t["side"]=="02" for t in ts), sells=sum(t["side"]=="01" for t in ts),
+        displayed=shown["values"].get(day,{})
+        per_day.append(dict(display_realized_pnl=displayed.get("pnl"), display_source=displayed.get("source","unavailable"), date=day, buys=sum(t["side"]=="02" for t in ts), sells=sum(t["side"]=="01" for t in ts),
                             broker_realized_pnl=pnl, broker_rate=reported.get("rate"),
                             item_realized_pnl=details if data["ok"]["profits"] else None,
                             difference=delta, matches=delta==0 if delta is not None else None,
@@ -315,6 +342,7 @@ def diagnostic_report(data):
                 source="KIS domestic read-only API", start=data["start"], end=data["end"], fetched_at=data["stamp"],
                 complete=data["ok"], counts=dict(trades=len(trades), buys=sum(t["side"]=="02" for t in trades),
                 sells=sum(t["side"]=="01" for t in trades), holdings=len(holdings), realized_profit_rows=len(profits), daily_rows=len(data["daily"])),
+                display_summary=dict(month=data["start"].strftime("%Y-%m"), realized_pnl=shown["total"], source=shown["source"], trade_coverage_check=shown["coverage"]),
                 monthly=monthly, daily=per_day, trades=trades, holdings=holdings, realized_profit=profits,all_profit_rows=all_items)
 
 def report_json(data):
@@ -333,12 +361,15 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
     y,m=map(int,month.split("-"))
     def in_month(d): return d.year==y and d.month==m
     ts=[t for t in data["trades"] if in_month(t["day"])]
-    ds=[v["pnl"] for d,v in data["daily"].items() if in_month(d)]
-    month_pnl=sum(ds,Decimal(0)) if ok["daily"] else None
+    shown=displayed_profit(data)
+    ds=[v["pnl"] for d,v in shown["values"].items() if in_month(d)]
+    month_pnl=shown["total"]
+    pnl_label="조회기간 내 실현손익" if shown["source"]=="broker_daily" else "종목별 조회 손익 합계" if shown["source"]=="item_sum_unreconciled" else "손익 조회 미완료"
+    if shown["source"]=="item_sum_unreconciled" and not shown["coverage"]: pnl_label+=" (부분 자료)"
     buys=sum(t["side"]=="02" for t in ts)
     sells=sum(t["side"]=="01" for t in ts)
     count=lambda n,complete: str(n) if complete else str(n)+"+"
-    dates=sorted({t["day"] for t in data["trades"]}|set(data["daily"])|{t["day"] for t in data["profits"]},reverse=True)
+    dates=sorted({t["day"] for t in data["trades"]}|set(shown["values"])|{t["day"] for t in data["profits"]},reverse=True)
     visible_dates=[d for d in dates if in_month(d)]
     try:
         chosen=dt.date.fromisoformat(selected) if selected else None
@@ -359,7 +390,9 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
         labels={"trades":"체결","holdings":"보유잔고","profits":"종목별 손익","daily":"일별 손익"}
         body+='<p class="warn">일부 조회가 불완전합니다: '+e(", ".join(labels[k] for k,v in ok.items() if not v))+'. 확인되지 않은 값을 확정 손익으로 표시하지 않습니다.</p>'
     if view=="calendar":
-        body+='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · 조회기간 내 실현손익</small><div class="amount '+tone(month_pnl)+'">'+money(month_pnl,True)+'</div><div class="metrics"><div class="metric"><small>매수</small><b>'+count(buys,ok["trades"])+'건</b></div><div class="metric"><small>매도</small><b>'+count(sells,ok["trades"])+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+count(len(ds),ok["daily"])+'일</b></div></div></section>'
+        body+='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · '+e(pnl_label)+'</small><div class="amount '+tone(month_pnl)+'">'+money(month_pnl,True)+'</div><div class="metrics"><div class="metric"><small>매수</small><b>'+count(buys,ok["trades"])+'건</b></div><div class="metric"><small>매도</small><b>'+count(sells,ok["trades"])+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+count(len(ds),ok["daily"] or shown["coverage"])+'일</b></div></div></section>'
+        if shown["source"]=="item_sum_unreconciled":
+            body+='<p class="warn">과거 월의 일별 손익 조회가 불완전하여 증권사 종목별 손익을 합산해 표시합니다. 일별 API와 대조하지 못한 값입니다.'+(' 매매내역과 손익 행의 대응도 일부 확인되지 않았습니다.' if not shown["coverage"] else '')+'</p>'
         ix=months.index(month)
         body+='<section><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="calendar"><label for="monthpicker">최근 12개월</label><select id="monthpicker" name="month">'+''.join('<option value="'+e(mon)+'"'+(' selected' if mon==month else '')+'>'+e(mon[:4]+'년 '+str(int(mon[5:]))+'월')+'</option>' for mon in reversed(months))+'</select><button class="btn light compact" type="submit">이동</button></form><div class="monthnav">'
         body+=('<a class="arrow" aria-label="이전 달" href="'+url(mon=months[ix-1])+'">‹</a>' if ix>0 else '<span class="arrow off" aria-hidden="true">‹</span>')
@@ -371,7 +404,7 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
                 if d.month!=m:
                     body+='<div></div>'; continue
                 total=sum(t["day"]==d for t in ts)
-                pnl=data["daily"].get(d,{}).get("pnl") if ok["daily"] else None
+                pnl=shown["values"].get(d,{}).get("pnl")
                 color="sun" if d.weekday()==6 else "sat" if d.weekday()==5 else ""
                 active=start<=d<=end
                 classes="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==end else "")+(" up" if pnl is not None and pnl>0 else " down" if pnl is not None and pnl<0 else "")
@@ -380,9 +413,9 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
                 if total: body+='<small class="count">'+count(total,ok["trades"])+'건</small>'
                 body+='</a>' if active else '</div>'
         body+='</div><p class="sub summaryline">초록 수익 · 빨강 손실 · 날짜를 누르면 상세 내역 표시</p></section>'
-        day=data["daily"].get(chosen,{}) if ok["daily"] else {}
+        day=shown["values"].get(chosen,{})
         p=day.get("pnl")
-        body+='<section id="detail"><div class="detailhead"><div class="row"><h2>'+e(chosen.strftime("%m월 %d일"))+' 매매 내역</h2><span class="tag">선택 날짜</span></div><div class="detailpnl '+tone(p)+'">'+money(p,True)+'</div><small>일별 실현손익 · '+rate(day.get("rate"))+'</small></div>'
+        body+='<section id="detail"><div class="detailhead"><div class="row"><h2>'+e(chosen.strftime("%m월 %d일"))+' 매매 내역</h2><span class="tag">선택 날짜</span></div><div class="detailpnl '+tone(p)+'">'+money(p,True)+'</div><small>'+("종목별 손익 합산 · 일별 대조 미완료" if shown["source"]=="item_sum_unreconciled" else "일별 실현손익 · "+rate(day.get("rate")))+'</small></div>'
         entries=sorted((t for t in ts if t["day"]==chosen),key=lambda t:t["t"])
         for t in entries:
             buy=t["side"]=="02"
@@ -408,7 +441,7 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
         body+='</section>'
     else:
         body+='<section><h2>데이터 관리</h2><p class="sub">조회 기간: '+e(start)+' ~ '+e(end)+'<br>선택 월 조회 · 과거 월 최대 6시간 캐시 · 읽기 전용</p><div class="actions"><a class="btn" href="/report.json?month='+e(month)+'">JSON 검증 파일 저장</a><a class="btn light" href="/logout">로그아웃</a></div><p class="sub">JSON에 계좌번호와 종목명은 포함하지 않습니다. 실제 거래 금액은 포함됩니다.</p></section>'
-    body+='<footer>선택 월 조회 범위: '+e(start)+' ~ '+e(end)+'. 월간 손익은 해당 범위 내 증권사 제공값이며 평가손익과 구분합니다. 건수는 주문별 누적 체결행 기준입니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 최근 12개월을 월별로 조회합니다. 과거 월은 선택 시 조회하고 새로고침으로 갱신할 수 있습니다. 영구 저장 및 백그라운드 예약 조회는 아직 제공하지 않습니다.</footer>'
+    body+='<footer>선택 월 조회 범위: '+e(start)+' ~ '+e(end)+'. 월간 손익은 해당 범위 내 증권사 일별 손익 또는 명시된 종목별 조회 손익 합산이며 평가손익과 구분합니다. 건수는 주문별 누적 체결행 기준입니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 최근 12개월을 월별로 조회합니다. 과거 월은 선택 시 조회하고 새로고침으로 갱신할 수 있습니다. 영구 저장 및 백그라운드 예약 조회는 아직 제공하지 않습니다.</footer>'
     return shell(body)
 
 def valid_session(cookie_header):
@@ -579,7 +612,7 @@ def startup_check():
             try:
                 historical=snapshot(mon)
                 audit=diagnostic_report(historical)
-                print("TRADE_NOTE_HISTORY_CHECK "+json.dumps({"month":mon,"ok":historical["ok"],"trades":len(historical["trades"]),"profit_rows":len(historical["profits"]),"daily_rows":len(historical["daily"]),"daily_mismatches":sum(r["all_items_match"] is False for r in audit["daily"]),"render_ok":mon in render(historical)}),flush=True)
+                print("TRADE_NOTE_HISTORY_CHECK "+json.dumps({"month":mon,"ok":historical["ok"],"trades":len(historical["trades"]),"profit_rows":len(historical["profits"]),"daily_rows":len(historical["daily"]),"daily_mismatches":sum(r["all_items_match"] is False for r in audit["daily"]),"render_ok":mon in render(historical),"display_source":audit["display_summary"]["source"],"display_total_available":audit["display_summary"]["realized_pnl"] is not None,"display_coverage":audit["display_summary"]["trade_coverage_check"]}),flush=True)
             except Exception:
                 print("TRADE_NOTE_HISTORY_CHECK "+json.dumps({"month":mon,"failed":True}),flush=True)
     except Exception:
