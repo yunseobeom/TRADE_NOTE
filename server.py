@@ -15,17 +15,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
 SESSIONS = {}
-CACHE = None
-CACHE_TIME = 0.0
+MONTH_CACHE = {}
+HOLDINGS_CACHE = None
+HOLDINGS_TIME = 0.0
 TOKEN = None
 TOKEN_UNTIL = 0.0
 LAST_LOGIN = 0.0
-CSS = """:root{color-scheme:light;--bg:#f4f6fa;--ink:#17263a;--sub:#63748b;--line:#e4e9f0;--blue:#254b83;--gain:#087d59;--loss:#c13748}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;-webkit-text-size-adjust:100%}main{max-width:620px;margin:auto;padding:16px 14px calc(28px + env(safe-area-inset-bottom))}h1{font-size:21px;letter-spacing:1.6px;margin:0;font-weight:850}h2{font-size:17px;margin:0;font-weight:750}h3{font-size:15px;margin:0}p{line-height:1.55}.sub,small{font-size:12px;color:var(--sub)}section{border:1px solid var(--line);background:#fff;border-radius:20px;margin:12px 0;padding:15px;box-shadow:0 4px 18px #21395706}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.top{margin-bottom:14px}.brand{display:flex;align-items:center;gap:10px}.mark{width:37px;height:37px;border-radius:12px;background:#1b3656;color:white;display:grid;place-items:center;font-size:23px;font-weight:800}.hero{background:#19334f;color:white;border:0;padding:19px 18px}.hero small,.hero .sub{color:#c3d2e4}.hero .amount{font-size:35px;font-weight:800;letter-spacing:-1.6px;margin:7px 0 15px}.hero .gain{color:#81e7ba}.hero .loss{color:#ffabb2}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;border-top:1px solid #ffffff24;padding-top:13px}.metric b{display:block;font-size:19px;margin-top:3px;font-variant-numeric:tabular-nums}.tabs{display:flex;border:1px solid var(--line);padding:4px;background:white;border-radius:13px;gap:4px;margin:12px 0}.tabs a{flex:1;text-align:center;padding:11px 3px;text-decoration:none;color:var(--sub);font-weight:650;font-size:13px;border-radius:9px}.tabs .active{background:#e8eef8;color:#234c85}.monthnav{display:grid;grid-template-columns:38px 1fr 38px;align-items:center;text-align:center;gap:8px;margin-bottom:12px}.arrow{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--line);border-radius:11px;text-decoration:none;color:var(--blue);font-size:23px}.arrow.off{opacity:.3}.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.day{min-height:60px;background:#f6f8fb;border:1px solid transparent;border-radius:9px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:6px 1px;text-decoration:none;color:inherit;gap:3px;min-width:0;font-variant-numeric:tabular-nums}.day small{font-size:10px;line-height:1.18;text-align:center;letter-spacing:-.4px;overflow-wrap:anywhere;max-width:100%}.day .pnl{font-weight:750}.day .count{font-size:9px;color:#6b7b90}.day.chosen{border-color:#315f9c;box-shadow:inset 0 0 0 1px #315f9c}.day.today>span:first-child{font-weight:850;text-decoration:underline;text-underline-offset:3px}.day.up{background:#ecf8f2}.day.down{background:#fff1f2}.dow{text-align:center;font-size:11px;font-weight:600;padding:6px 0;color:var(--sub)}.sun,.loss{color:var(--loss)}.sat{color:#2866bd}.gain{color:var(--gain)}.muted{opacity:.33}.amount{font-size:26px;font-weight:780;font-variant-numeric:tabular-nums}.line{padding:11px 0;border-bottom:1px solid var(--line)}.line:last-child{border:0}.tag{display:inline-block;font-size:11px;font-weight:700;padding:3px 7px;border-radius:7px;background:#edf1f7;color:#526780}.buy{background:#fcebed;color:#b33142}.sell{background:#eaf1ff;color:#2d5a9b}.warn{color:#97531c;font-size:13px}.stockname{font-weight:700;overflow-wrap:anywhere;max-width:100%}.detailhead{padding-bottom:10px;border-bottom:1px solid var(--line)}.detailpnl{font-size:24px;font-weight:780}.meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:5px}.meta small{font-size:11px}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions a{flex:1;text-align:center;min-width:100px}.statusdot{display:inline-block;width:7px;height:7px;background:var(--gain);border-radius:50%;margin-right:5px}.statusdot.partial{background:#c88735}a{color:var(--blue)}button,.btn,input{font:inherit;padding:12px;border:1px solid #d5deea;border-radius:12px;background:white;color:var(--ink)}button,.btn{background:#19334f;color:white;text-decoration:none;cursor:pointer;font-weight:650}.btn.light{background:#fff;color:var(--blue)}.btn.compact{font-size:12px;padding:8px 11px}input{width:100%;margin:8px 0 12px;font-size:16px}form.refreshform{margin:0}form.refreshform button{min-height:44px;min-width:100px}footer{color:var(--sub);font-size:11px;line-height:1.7;padding:8px 3px}details summary{font-weight:650;cursor:pointer}.summaryline{margin:8px 0 0}a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid #487bbd;outline-offset:2px}@media(max-width:375px){main{padding:12px 8px}section{padding:12px}.day{min-height:55px}.day small{font-size:9px}.hero .amount{font-size:30px}}"""
+CSS = """:root{color-scheme:light;--bg:#f4f6fa;--ink:#17263a;--sub:#63748b;--line:#e4e9f0;--blue:#254b83;--gain:#087d59;--loss:#c13748}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;-webkit-text-size-adjust:100%}main{max-width:620px;margin:auto;padding:16px 14px calc(28px + env(safe-area-inset-bottom))}h1{font-size:21px;letter-spacing:1.6px;margin:0;font-weight:850}h2{font-size:17px;margin:0;font-weight:750}h3{font-size:15px;margin:0}p{line-height:1.55}.sub,small{font-size:12px;color:var(--sub)}section{border:1px solid var(--line);background:#fff;border-radius:20px;margin:12px 0;padding:15px;box-shadow:0 4px 18px #21395706}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.top{margin-bottom:14px}.brand{display:flex;align-items:center;gap:10px}.mark{width:37px;height:37px;border-radius:12px;background:#1b3656;color:white;display:grid;place-items:center;font-size:23px;font-weight:800}.hero{background:#19334f;color:white;border:0;padding:19px 18px}.hero small,.hero .sub{color:#c3d2e4}.hero .amount{font-size:35px;font-weight:800;letter-spacing:-1.6px;margin:7px 0 15px}.hero .gain{color:#81e7ba}.hero .loss{color:#ffabb2}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;border-top:1px solid #ffffff24;padding-top:13px}.metric b{display:block;font-size:19px;margin-top:3px;font-variant-numeric:tabular-nums}.tabs{display:flex;border:1px solid var(--line);padding:4px;background:white;border-radius:13px;gap:4px;margin:12px 0}.tabs a{flex:1;text-align:center;padding:11px 3px;text-decoration:none;color:var(--sub);font-weight:650;font-size:13px;border-radius:9px}.tabs .active{background:#e8eef8;color:#234c85}.monthnav{display:grid;grid-template-columns:38px 1fr 38px;align-items:center;text-align:center;gap:8px;margin-bottom:12px}.arrow{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--line);border-radius:11px;text-decoration:none;color:var(--blue);font-size:23px}.arrow.off{opacity:.3}.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.day{min-height:60px;background:#f6f8fb;border:1px solid transparent;border-radius:9px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:6px 1px;text-decoration:none;color:inherit;gap:3px;min-width:0;font-variant-numeric:tabular-nums}.day small{font-size:10px;line-height:1.18;text-align:center;letter-spacing:-.4px;overflow-wrap:anywhere;max-width:100%}.day .pnl{font-weight:750}.day .count{font-size:9px;color:#6b7b90}.day.chosen{border-color:#315f9c;box-shadow:inset 0 0 0 1px #315f9c}.day.today>span:first-child{font-weight:850;text-decoration:underline;text-underline-offset:3px}.day.up{background:#ecf8f2}.day.down{background:#fff1f2}.dow{text-align:center;font-size:11px;font-weight:600;padding:6px 0;color:var(--sub)}.sun,.loss{color:var(--loss)}.sat{color:#2866bd}.gain{color:var(--gain)}.muted{opacity:.33}.amount{font-size:26px;font-weight:780;font-variant-numeric:tabular-nums}.line{padding:11px 0;border-bottom:1px solid var(--line)}.line:last-child{border:0}.tag{display:inline-block;font-size:11px;font-weight:700;padding:3px 7px;border-radius:7px;background:#edf1f7;color:#526780}.buy{background:#fcebed;color:#b33142}.sell{background:#eaf1ff;color:#2d5a9b}.warn{color:#97531c;font-size:13px}.stockname{font-weight:700;overflow-wrap:anywhere;max-width:100%}.detailhead{padding-bottom:10px;border-bottom:1px solid var(--line)}.detailpnl{font-size:24px;font-weight:780}.meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:5px}.meta small{font-size:11px}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions a{flex:1;text-align:center;min-width:100px}.statusdot{display:inline-block;width:7px;height:7px;background:var(--gain);border-radius:50%;margin-right:5px}.statusdot.partial{background:#c88735}a{color:var(--blue)}button,.btn,input{font:inherit;padding:12px;border:1px solid #d5deea;border-radius:12px;background:white;color:var(--ink)}button,.btn{background:#19334f;color:white;text-decoration:none;cursor:pointer;font-weight:650}.btn.light{background:#fff;color:var(--blue)}.btn.compact{font-size:12px;padding:8px 11px}input{width:100%;margin:8px 0 12px;font-size:16px}.monthpick{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px}.monthpick label{font-size:12px;color:var(--sub)}.monthpick select{flex:1;min-width:110px;border:1px solid var(--line);border-radius:10px;padding:8px;font:inherit;color:var(--ink);background:white}.monthpick button{min-height:36px}form.refreshform{margin:0}form.refreshform button{min-height:44px;min-width:100px}footer{color:var(--sub);font-size:11px;line-height:1.7;padding:8px 3px}details summary{font-weight:650;cursor:pointer}.summaryline{margin:8px 0 0}a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid #487bbd;outline-offset:2px}@media(max-width:375px){main{padding:12px 8px}section{padding:12px}.day{min-height:55px}.day small{font-size:9px}.hero .amount{font-size:30px}}"""
 def e(value):
     return escape(str(value), quote=True)
 
@@ -113,26 +114,61 @@ def fetch_pages(endpoint, tr_id, params, headers):
         time.sleep(0.5)
     return rows, False
 
-def load_snapshot():
+def month_shift(d,delta):
+    n=d.year*12+d.month-1+delta
+    y,m=divmod(n,12)
+    return dt.date(y,m+1,min(d.day,calendar.monthrange(y,m+1)[1]))
+
+def available_months(today=None):
+    today=today or dt.datetime.now(KST).date()
+    return [month_shift(today.replace(day=1),i).strftime("%Y-%m") for i in range(-11,1)]
+
+def resolve_month(month,today=None):
+    choices=available_months(today)
+    return month if month in choices else choices[-1]
+
+def load_snapshot(month=None,force=False):
+    global HOLDINGS_CACHE,HOLDINGS_TIME
     key,secret,account,product = identity()
     head = headers_for(key,secret)
     today = dt.datetime.now(KST).date()
-    start = today-dt.timedelta(days=29)
-    common = dict(CANO=account,ACNT_PRDT_CD=product,CTX_AREA_FK100="",CTX_AREA_NK100="")
-    dates = dict(INQR_STRT_DT=start.strftime("%Y%m%d"),INQR_END_DT=today.strftime("%Y%m%d"))
-    specs = {
-      "trades": ("inquire-daily-ccld","TTTC0081R",dict(common,**dates,SLL_BUY_DVSN_CD="00",PDNO="",CCLD_DVSN="01",INQR_DVSN="00",INQR_DVSN_3="00",ORD_GNO_BRNO="",ODNO="",INQR_DVSN_1="",EXCG_ID_DVSN_CD="ALL")),
-      "holdings": ("inquire-balance","TTTC8434R",dict(common,AFHR_FLPR_YN="N",OFL_YN="",INQR_DVSN="02",UNPR_DVSN="01",FUND_STTL_ICLD_YN="N",FNCG_AMT_AUTO_RDPT_YN="N",PRCS_DVSN="00")),
-      "profits": ("inquire-period-trade-profit","TTTC8715R",dict(common,**dates,SORT_DVSN="02",CBLC_DVSN="00",PDNO="")),
-      "daily": ("inquire-period-profit","TTTC8708R",dict(common,**dates,SORT_DVSN="00",INQR_DVSN="00",CBLC_DVSN="00",PDNO=""))
-    }
-    out = {"start":start,"end":today,"stamp":dt.datetime.now(KST),"ok":{}}
-    for name,(endpoint,tr_id,params) in specs.items():
+    month=resolve_month(month,today)
+    y,m=map(int,month.split("-"))
+    start=dt.date(y,m,1)
+    end=min(today,dt.date(y,m,calendar.monthrange(y,m)[1]))
+    cutoff=month_shift(today,-3)
+    common=dict(CANO=account,ACNT_PRDT_CD=product,CTX_AREA_FK100="",CTX_AREA_NK100="")
+    def dates(a,b):
+        return dict(INQR_STRT_DT=a.strftime("%Y%m%d"),INQR_END_DT=b.strftime("%Y%m%d"))
+    def get(endpoint,tr_id,params):
         try:
-            out[name],out["ok"][name] = fetch_pages(endpoint,tr_id,params,head)
+            return fetch_pages(endpoint,tr_id,params,head)
         except Exception:
-            out[name],out["ok"][name] = [],False
-        time.sleep(0.4)
+            return [],False
+        finally:
+            time.sleep(0.35)
+    order=dict(common,SLL_BUY_DVSN_CD="00",PDNO="",CCLD_DVSN="01",INQR_DVSN="00",INQR_DVSN_3="00",ORD_GNO_BRNO="",ODNO="",INQR_DVSN_1="",EXCG_ID_DVSN_CD="ALL")
+    # Use non-overlapping date windows on both sides of the three-calendar-month boundary.
+    ranges=[]
+    if start<cutoff:
+        ranges.append((start,min(end,cutoff-dt.timedelta(days=1)),"CTSC9215R"))
+    if end>=cutoff:
+        ranges.append((max(start,cutoff),end,"TTTC0081R"))
+    out={"start":start,"end":end,"stamp":dt.datetime.now(KST),"ok":{},"trades":[]}
+    out["ok"]["trades"]=True
+    for a,b,tr_id in ranges:
+        rows,complete=get("inquire-daily-ccld",tr_id,dict(order,**dates(a,b)))
+        out["trades"].extend(rows)
+        out["ok"]["trades"] &= complete
+    now=time.monotonic()
+    if force or HOLDINGS_CACHE is None or now-HOLDINGS_TIME>=120:
+        result=get("inquire-balance","TTTC8434R",dict(common,AFHR_FLPR_YN="N",OFL_YN="",INQR_DVSN="02",UNPR_DVSN="01",FUND_STTL_ICLD_YN="N",FNCG_AMT_AUTO_RDPT_YN="N",PRCS_DVSN="00"))
+        HOLDINGS_CACHE=result
+        HOLDINGS_TIME=time.monotonic()
+    out["holdings"],out["ok"]["holdings"]=HOLDINGS_CACHE
+    out["profits"],out["ok"]["profits"]=get("inquire-period-trade-profit","TTTC8715R",dict(common,**dates(start,end),SORT_DVSN="02",CBLC_DVSN="00",PDNO=""))
+    out["daily"],out["ok"]["daily"]=get("inquire-period-profit","TTTC8708R",dict(common,**dates(start,end),SORT_DVSN="00",INQR_DVSN="00",CBLC_DVSN="00",PDNO=""))
+    out["stamp"]=dt.datetime.now(KST)
     return normalize_snapshot(out)
 
 def normalize_snapshot(data):
@@ -200,34 +236,37 @@ def normalize_snapshot(data):
             data["ok"]["daily"]=False
     return dict(start=start,end=end,stamp=data["stamp"],ok=data["ok"],trades=trades,holdings=holdings,profits=profits,daily=daily,all_profit_rows=all_profit_rows)
 
-def snapshot():
-    global CACHE,CACHE_TIME
+def snapshot(month=None):
+    month=resolve_month(month)
     with LOCK:
         now=time.monotonic()
-        if CACHE is not None and now-CACHE_TIME<120:
-            return CACHE
-        CACHE=load_snapshot()
-        CACHE_TIME=time.monotonic()
-        return CACHE
+        old=MONTH_CACHE.get(month)
+        # Past months are fetched on demand; keep a successful result for up to 6h.
+        ttl=120 if month==available_months()[-1] else 21600
+        if old is not None and now-old[1]<(ttl if all(old[0]["ok"].values()) else 30):
+            return old[0]
+        fresh=load_snapshot(month)
+        MONTH_CACHE[month]=(fresh,time.monotonic())
+        for k in list(MONTH_CACHE):
+            if k not in available_months(): MONTH_CACHE.pop(k,None)
+        return fresh
 
-def refresh_snapshot():
-    """Explicit user refresh bypasses normal 120s cache, with a 10s safety cooldown."""
-    global CACHE,CACHE_TIME
+def refresh_snapshot(month=None):
+    month=resolve_month(month)
     with LOCK:
         now=time.monotonic()
-        if CACHE is not None and now-CACHE_TIME<10:
-            return CACHE,"cooldown"
+        old=MONTH_CACHE.get(month)
+        if old is not None and now-old[1]<10:
+            return old[0],"cooldown"
         try:
-            fresh=load_snapshot()
+            fresh=load_snapshot(month,force=True)
         except Exception:
-            if CACHE is not None:
-                return CACHE,"stale"
+            if old is not None: return old[0],"stale"
             raise
-        if CACHE is not None and all(CACHE["ok"].values()) and not all(fresh["ok"].values()):
-            return CACHE,"stale"
-        CACHE=fresh
-        CACHE_TIME=time.monotonic()
-        return CACHE,"fresh" if all(fresh["ok"].values()) else "partial"
+        if old is not None and all(old[0]["ok"].values()) and not all(fresh["ok"].values()):
+            return old[0],"stale"
+        MONTH_CACHE[month]=(fresh,time.monotonic())
+        return fresh,"fresh" if all(fresh["ok"].values()) else "partial"
 
 def diagnostic_report(data):
     """Reviewable snapshot; no account identifiers, credentials, or stock names/codes."""
@@ -289,17 +328,13 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
     start,end=data["start"],data["end"]
     ok=data["ok"]
     if view not in ("calendar","holdings","settings"): view="calendar"
-    months=[]
-    cursor=start.replace(day=1)
-    while cursor<=end:
-        months.append(cursor.strftime("%Y-%m"))
-        cursor=(cursor.replace(day=28)+dt.timedelta(days=4)).replace(day=1)
-    if month not in months: month=months[-1]
+    months=available_months()
+    month=start.strftime("%Y-%m")
     y,m=map(int,month.split("-"))
     def in_month(d): return d.year==y and d.month==m
     ts=[t for t in data["trades"] if in_month(t["day"])]
     ds=[v["pnl"] for d,v in data["daily"].items() if in_month(d)]
-    month_pnl=sum(ds,Decimal(0)) if ok["daily"] and ds else None
+    month_pnl=sum(ds,Decimal(0)) if ok["daily"] else None
     buys=sum(t["side"]=="02" for t in ts)
     sells=sum(t["side"]=="01" for t in ts)
     count=lambda n,complete: str(n) if complete else str(n)+"+"
@@ -326,7 +361,7 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
     if view=="calendar":
         body+='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · 조회기간 내 실현손익</small><div class="amount '+tone(month_pnl)+'">'+money(month_pnl,True)+'</div><div class="metrics"><div class="metric"><small>매수</small><b>'+count(buys,ok["trades"])+'건</b></div><div class="metric"><small>매도</small><b>'+count(sells,ok["trades"])+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+count(len(ds),ok["daily"])+'일</b></div></div></section>'
         ix=months.index(month)
-        body+='<section><div class="monthnav">'
+        body+='<section><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="calendar"><label for="monthpicker">최근 12개월</label><select id="monthpicker" name="month">'+''.join('<option value="'+e(mon)+'"'+(' selected' if mon==month else '')+'>'+e(mon[:4]+'년 '+str(int(mon[5:]))+'월')+'</option>' for mon in reversed(months))+'</select><button class="btn light compact" type="submit">이동</button></form><div class="monthnav">'
         body+=('<a class="arrow" aria-label="이전 달" href="'+url(mon=months[ix-1])+'">‹</a>' if ix>0 else '<span class="arrow off" aria-hidden="true">‹</span>')
         body+='<h2>'+str(y)+'년 '+str(m)+'월</h2>'
         body+=('<a class="arrow" aria-label="다음 달" href="'+url(mon=months[ix+1])+'">›</a>' if ix<len(months)-1 else '<span class="arrow off" aria-hidden="true">›</span>')
@@ -372,8 +407,8 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
             body+='<div class="line"><div class="row"><strong class="stockname">'+e(h["name"])+'</strong><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+'</strong></div><div class="row"><small>'+qty(h["q"])+'주 · 평균 '+money(h["avg"])+' · 현재 '+money(h["current"])+'</small><strong class="'+tone(h["pnl"])+'">'+rate(h["rate"])+'</strong></div></div>'
         body+='</section>'
     else:
-        body+='<section><h2>데이터 관리</h2><p class="sub">조회 기간: '+e(start)+' ~ '+e(end)+'<br>최대 2분 캐시 · 읽기 전용</p><div class="actions"><a class="btn" href="/report.json">JSON 검증 파일 저장</a><a class="btn light" href="/logout">로그아웃</a></div><p class="sub">JSON에 계좌번호와 종목명은 포함하지 않습니다. 실제 거래 금액은 포함됩니다.</p></section>'
-    body+='<footer>최근 30일 조회 범위: '+e(start)+' ~ '+e(end)+'. 월간 손익은 해당 범위 내 증권사 제공값이며 평가손익과 구분합니다. 건수는 주문별 누적 체결행 기준입니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 자동 조회는 앱 진입 시 실행되며 장기 저장 및 백그라운드 예약 조회는 아직 제공하지 않습니다.</footer>'
+        body+='<section><h2>데이터 관리</h2><p class="sub">조회 기간: '+e(start)+' ~ '+e(end)+'<br>선택 월 조회 · 과거 월 최대 6시간 캐시 · 읽기 전용</p><div class="actions"><a class="btn" href="/report.json?month='+e(month)+'">JSON 검증 파일 저장</a><a class="btn light" href="/logout">로그아웃</a></div><p class="sub">JSON에 계좌번호와 종목명은 포함하지 않습니다. 실제 거래 금액은 포함됩니다.</p></section>'
+    body+='<footer>선택 월 조회 범위: '+e(start)+' ~ '+e(end)+'. 월간 손익은 해당 범위 내 증권사 제공값이며 평가손익과 구분합니다. 건수는 주문별 누적 체결행 기준입니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 최근 12개월을 월별로 조회합니다. 과거 월은 선택 시 조회하고 새로고침으로 갱신할 수 있습니다. 영구 저장 및 백그라운드 예약 조회는 아직 제공하지 않습니다.</footer>'
     return shell(body)
 
 def valid_session(cookie_header):
@@ -432,7 +467,8 @@ class Handler(BaseHTTPRequestHandler):
             if not token:
                 self.reply(303,location="/");return
             try:
-                data=snapshot()
+                query=parse_qs(urlsplit(self.path).query)
+                data=snapshot(query.get("month",[None])[0])
                 self.reply(200,report_json(data),mime="application/json; charset=utf-8",filename="TRADE_NOTE_"+VERSION+"_"+data["end"].isoformat()+".json")
             except Exception:
                 self.reply(503,shell('<section><p>JSON 생성 실패. 다시 조회하세요.</p><a href="/app">돌아가기</a></section>'))
@@ -443,7 +479,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200,login_page());return
         try:
             query=parse_qs(urlsplit(self.path).query)
-            self.reply(200,render(snapshot(),query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],csrf=refresh_csrf(token)))
+            view=query.get("view",["calendar"])[0]
+            requested=None if view=="holdings" else query.get("month",[None])[0]
+            self.reply(200,render(snapshot(requested),query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],csrf=refresh_csrf(token)))
         except Exception:
             self.reply(503,shell('<section><p>조회 실패. 잠시 후 다시 조회하세요.</p><a href="/app">다시 조회</a></section>'))
     def do_POST(self):
@@ -463,7 +501,7 @@ class Handler(BaseHTTPRequestHandler):
             if not valid_refresh_csrf(token,query.get("csrf",[""])[0]):
                 self.reply(403,shell('<section><h2>화면을 다시 열어 주세요</h2><p>이전 화면의 보안 인증이 만료되었습니다.</p><a class="btn" href="/app">TRADE NOTE 다시 열기</a></section>'));return
             try:
-                data,status=refresh_snapshot()
+                data,status=refresh_snapshot(None if query.get("view",["calendar"])[0]=="holdings" else query.get("month",[None])[0])
                 self.reply(200,render(data,query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],status,csrf=refresh_csrf(token)))
             except Exception:
                 self.reply(503,shell('<section><p>새로고침 실패. 다시 시도하세요.</p><a href="/app">돌아가기</a></section>'))
@@ -530,12 +568,20 @@ def startup_check():
         assert "손익 달력" in html and "선택 날짜" in html
         assert "보유 종목" in render(data,view="holdings")
         assert "JSON 검증 파일 저장" in render(data,view="settings")
-        assert "월" in render(data,month=data["start"].strftime("%Y-%m"))
+        assert "최근 12개월" in html and len(available_months())==12
         assert test_refresh_http()
         exported=json.loads(report_json(data))
         assert exported["counts"]["trades"]==len(data["trades"])
         assert "ticker" not in exported["trades"][0] if exported["trades"] else True
         print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000,"refresh_form_ok":True,"refresh_http_null_origin_ok":True,"csrf_rejection_ok":True,"refresh_result":refresh_result,"refresh_repeat_result":repeat_result,"report_ok":exported["schema"]=="trade-note-diagnostic-2","report_daily_matches":sum(row["matches"] is True for row in exported["daily"]),"report_daily_differences":sum(row["matches"] is False for row in exported["daily"]),"all_item_rows":len(exported["all_profit_rows"]),"all_item_matches":sum(row["all_items_match"] is True for row in exported["daily"]),"all_item_differences":sum(row["all_items_match"] is False for row in exported["daily"]),"buy_fee_only_days":sum(row["non_sale_fee_only_match"] for row in exported["daily"])}),flush=True)
+        # Verify each historical month separately; log only counts and completeness.
+        for mon in reversed(available_months()[:-1]):
+            try:
+                historical=snapshot(mon)
+                audit=diagnostic_report(historical)
+                print("TRADE_NOTE_HISTORY_CHECK "+json.dumps({"month":mon,"ok":historical["ok"],"trades":len(historical["trades"]),"profit_rows":len(historical["profits"]),"daily_rows":len(historical["daily"]),"daily_mismatches":sum(r["all_items_match"] is False for r in audit["daily"]),"render_ok":mon in render(historical)}),flush=True)
+            except Exception:
+                print("TRADE_NOTE_HISTORY_CHECK "+json.dumps({"month":mon,"failed":True}),flush=True)
     except Exception:
         print("TRADE_NOTE_APP_CHECK FAILED",flush=True)
 
