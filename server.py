@@ -11,7 +11,7 @@ from html import escape
 
 LOCK = threading.Lock()
 last_attempt = 0.0
-FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용)</p><p>실제 거래내역은 표시하거나 저장하지 않습니다. 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
+FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.1)</p><p>실제 거래내역은 표시하거나 저장하지 않습니다. 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -28,15 +28,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def do_GET(self):
-        if self.path == "/health":
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        if path == "/health":
             self.reply(200, "OK", "text/plain")
-        elif self.path == "/":
+        elif path in ("/", "/diagnostic", "/index.html"):
             self.reply(200, FORM)
         else:
             self.reply(404, "Not found", "text/plain")
     def do_POST(self):
         global last_attempt
-        if self.path != "/probe":
+        if urllib.parse.urlsplit(self.path).path.rstrip("/") != "/probe":
             self.reply(404, "Not found", "text/plain")
             return
         try:
