@@ -9,15 +9,16 @@ import urllib.parse
 import urllib.error
 
 BASE = "https://openapi.koreainvestment.com:9443"
-def request(path, headers, params=None, payload=None):
+def request(path, headers, params=None, payload=None, with_headers=False):
     url = BASE + path
     if params is not None:
         url += "?" + urllib.parse.urlencode(params)
     body = None if payload is None else json.dumps(payload).encode()
     req = urllib.request.Request(url, data=body, headers=headers,
                                  method="POST" if body is not None else "GET")
-    with urllib.request.urlopen(req, timeout=25) as response:
-        return json.load(response)
+    with urllib.request.urlopen(req, timeout=10) as response:
+        body = json.load(response)
+        return (body, response.headers.get("tr_cont", "").strip().upper()) if with_headers else body
 
 def safe_code(value):
     value = str(value or "")
@@ -72,26 +73,63 @@ def run():
         print("AUTH_OK")
         stage = "READ_ONLY_QUERY"
         today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
-        start = today - dt.timedelta(days=6)
-        result = request("/uapi/overseas-stock/v1/trading/inquire-ccnl",
-                         {"authorization": "Bearer " + token, "appkey": key,
-                          "appsecret": secret, "tr_id": "TTTS3035R", "custtype": "P",
-                          "Content-Type": "application/json"},
-                         params={"CANO": account, "ACNT_PRDT_CD": product, "PDNO": "%",
-                                 "ORD_STRT_DT": start.strftime("%Y%m%d"),
-                                 "ORD_END_DT": today.strftime("%Y%m%d"),
-                                 "SLL_BUY_DVSN": "00", "CCLD_NCCS_DVSN": "01",
-                                 "OVRS_EXCG_CD": "%", "SORT_SQN": "DS",
-                                 "ORD_DT": "", "ORD_GNO_BRNO": "", "ODNO": "",
-                                 "CTX_AREA_NK200": "", "CTX_AREA_FK200": ""})
-        if str(result.get("rt_cd")) != "0":
-            print("QUERY_REJECTED", safe_code(result.get("msg_cd")))
-            return 4
-        if not isinstance(result.get("output"), list):
-            print("QUERY_RESPONSE_SCHEMA_UNCONFIRMED")
-            return 5
+        start = today - dt.timedelta(days=29)
+        path = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
+        headers = {"authorization": "Bearer " + token, "appkey": key,
+                   "appsecret": secret, "tr_id": "TTTS3035R", "custtype": "P",
+                   "Content-Type": "application/json", "tr_cont": ""}
+        params = {"CANO": account, "ACNT_PRDT_CD": product, "PDNO": "%",
+                  "ORD_STRT_DT": start.strftime("%Y%m%d"),
+                  "ORD_END_DT": today.strftime("%Y%m%d"),
+                  "SLL_BUY_DVSN": "00", "CCLD_NCCS_DVSN": "01",
+                  "OVRS_EXCG_CD": "%", "SORT_SQN": "DS",
+                  "ORD_DT": "", "ORD_GNO_BRNO": "", "ODNO": "",
+                  "CTX_AREA_NK200": "", "CTX_AREA_FK200": ""}
+        rows, pages, seen = [], [], set()
+        import time
+        stop = "UNKNOWN"
+        result = {}
+        for page in range(3):
+            try:
+                result, flag = request(path, headers, params=params, with_headers=True)
+            except Exception:
+                if not pages:
+                    raise
+                stop = "CONTINUATION_REQUEST_FAILED"
+                break
+            if str(result.get("rt_cd")) != "0":
+                if not pages:
+                    print("QUERY_REJECTED", safe_code(result.get("msg_cd")))
+                    return 4
+                stop = "CONTINUATION_REJECTED"
+                break
+            if not isinstance(result.get("output"), list):
+                if not pages:
+                    print("QUERY_RESPONSE_SCHEMA_UNCONFIRMED")
+                    return 5
+                stop = "CONTINUATION_SCHEMA_UNKNOWN"
+                break
+            batch = result["output"]
+            rows.extend(batch)
+            nk = str(result.get("ctx_area_nk200") or "")
+            fk = str(result.get("ctx_area_fk200") or "")
+            pages.append({"rows": len(batch), "flag": flag if flag in ("F", "M", "D", "E") else "ABSENT_OR_OTHER", "context": bool(nk.strip() or fk.strip())})
+            if flag not in ("F", "M"):
+                stop = "END_FLAG" if flag in ("D", "E") else "NO_RECOGNIZED_CONTINUATION_FLAG"
+                break
+            if not (nk.strip() or fk.strip()) or (nk, fk) in seen:
+                stop = "CURSOR_MISSING_OR_REPEATED"
+                break
+            if page == 2:
+                stop = "PAGE_LIMIT"
+                break
+            seen.add((nk, fk))
+            params.update({"CTX_AREA_NK200": nk, "CTX_AREA_FK200": fk})
+            headers["tr_cont"] = "N"
+            time.sleep(0.5)
         print("QUERY_ACCEPTED: response received; account and returned trades not independently verified")
-        summary = summarize_rows(result["output"], result, start, today)
+        summary = summarize_rows(rows, result, start, today)
+        summary.update({"pages": pages, "stop": stop})
         if "--private-preview" not in sys.argv:
             summary.pop("preview", None)
         print("SUMMARY_JSON " + json.dumps(summary, ensure_ascii=True))
