@@ -12,12 +12,12 @@ from html import escape
 
 LOCK = threading.Lock()
 last_attempt = 0.0
-FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.3)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
+FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.4)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
 
 def render_result(status, summary):
     def e(value):
         return escape(str(value))
-    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.3</p>"""
+    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.4</p>"""
     html = head + "<pre>" + e(status) + "</pre>"
     if "QUERY_ACCEPTED" in status.splitlines() and isinstance(summary, dict) and "rows" in summary:
         html += "<p>조회 기간: " + e(summary.get("start")) + " ~ " + e(summary.get("end")) + "</p>"
@@ -104,5 +104,53 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             LOCK.release()
 
+def run_authorized_startup_diagnostic():
+    """Short-lived opt-in diagnostic. Logs only aggregate counts, never records."""
+    import datetime as dt
+    import hashlib
+    deadline = os.getenv("TRADE_NOTE_DIAG_RUN_UNTIL", "")
+    try:
+        until = dt.datetime.fromisoformat(deadline)
+        seconds = (until - dt.datetime.now(dt.timezone.utc)).total_seconds()
+        if not 0 < seconds <= 900:
+            return
+    except (ValueError, TypeError):
+        return
+    marker = "/tmp/trade-note-diag-" + hashlib.sha256(deadline.encode()).hexdigest()[:20]
+    try:
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+    except OSError:
+        return
+    global last_attempt
+    with LOCK:
+        last_attempt = time.monotonic()
+        print("TRADE_NOTE_AGGREGATE_DIAG START", flush=True)
+        try:
+            result = subprocess.run([sys.executable, "-B", "kis_probe.py"],
+                                    capture_output=True, text=True, timeout=60, check=False)
+            allowed = {"CONFIG_REQUIRED", "AUTH_OK", "AUTH_REJECTED", "QUERY_REJECTED",
+                       "QUERY_RESPONSE_SCHEMA_UNCONFIRMED", "QUERY_ACCEPTED", "AUTH_HTTP_ERROR",
+                       "READ_ONLY_QUERY_HTTP_ERROR", "AUTH_FAILED", "READ_ONLY_QUERY_FAILED"}
+            statuses = []
+            aggregate = {}
+            for line in result.stdout.splitlines():
+                status = line.split(":")[0].split(" ")[0]
+                if status in allowed:
+                    statuses.append(status)
+                if line.startswith("SUMMARY_JSON "):
+                    data = json.loads(line[len("SUMMARY_JSON "):])
+                    aggregate = {"rows": int(data["rows"]),
+                                 "positive_qty_rows": int(data["positive_qty_rows"]),
+                                 "pages": [{"rows": int(x["rows"]), "flag": x["flag"] if x["flag"] in ("F", "M", "D", "E") else "ABSENT_OR_OTHER"}
+                                           for x in data.get("pages", [])[:3]],
+                                 "stop": data.get("stop") if data.get("stop") in ("END_FLAG", "NO_RECOGNIZED_CONTINUATION_FLAG", "CURSOR_MISSING_OR_REPEATED", "PAGE_LIMIT", "CONTINUATION_REQUEST_FAILED", "CONTINUATION_REJECTED", "CONTINUATION_SCHEMA_UNKNOWN") else "UNKNOWN"}
+            print("TRADE_NOTE_AGGREGATE_DIAG RESULT " + json.dumps({"statuses": statuses, "exit": result.returncode, "aggregate": aggregate}), flush=True)
+        except Exception:
+            print("TRADE_NOTE_AGGREGATE_DIAG FAILED", flush=True)
+
+
 if __name__ == "__main__":
-    ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
+    server = ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler)
+    threading.Thread(target=run_authorized_startup_diagnostic, daemon=True).start()
+    server.serve_forever()
