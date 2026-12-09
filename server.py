@@ -1,256 +1,347 @@
-"""Private, manual connectivity check. Does not expose transactions or credentials."""
-import os
-import json
+"""TRADE NOTE private read-only Korean stock calendar. No order endpoints or persistent account data."""
+import calendar
+import datetime as dt
 import hmac
-import time
+import json
+import os
+import re
+import secrets
 import threading
-import subprocess
-import sys
-import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import time
+from decimal import Decimal, InvalidOperation
 from html import escape
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, parse_qs
+from kis_probe import request
 
+VERSION = "0.3.0"
+KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
-last_attempt = 0.0
-FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.2.0)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
+SESSION_LOCK = threading.Lock()
+SESSIONS = {}
+CACHE = None
+CACHE_TIME = 0.0
+TOKEN = None
+TOKEN_UNTIL = 0.0
+LAST_LOGIN = 0.0
+CSS = """*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#182b3d;font:15px system-ui,-apple-system,sans-serif}main{max-width:760px;margin:auto;padding:20px 12px 50px}h1{font-size:24px;letter-spacing:1px;margin:0}h2{font-size:18px;margin:0 0 12px}h3{font-size:15px}p{line-height:1.55}.sub,small{font-size:12px;color:#607185}section{border:1px solid #e1e7ed;background:#fff;border-radius:17px;margin:14px 0;padding:16px}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.day{min-height:64px;background:#f5f7fa;border-radius:7px;display:flex;flex-direction:column;align-items:center;padding:5px 1px;text-decoration:none;color:inherit;gap:4px;overflow-wrap:anywhere;min-width:0}.day small{font-size:10px;text-align:center}.dow{text-align:center;font-size:12px;padding:7px 0}.sun,.loss{color:#c23d45}.sat{color:#2365c0}.gain{color:#087653}.muted{opacity:.42}.amount{font-size:25px;font-weight:750}.line{padding:10px 0;border-bottom:1px solid #e7ebf0}.line:last-child{border:0}.warn{color:#97531c;font-size:13px}a{color:#235575}button,.btn,input{font:inherit;padding:12px;border:1px solid #ccd7e0;border-radius:10px;background:white;color:#182b3d}button,.btn{background:#193b52;color:white;text-decoration:none;cursor:pointer}input{width:100%;margin:8px 0 12px}footer{color:#657489;font-size:12px;line-height:1.7}"""
+def e(value):
+    return escape(str(value), quote=True)
 
-def render_result(status, summary):
-    def e(value):
-        return escape(str(value))
-    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.2.0</p>"""
-    html = head + "<pre>" + e(status) + "</pre>"
-    if "QUERY_ACCEPTED" in status.splitlines() and isinstance(summary, dict) and "rows" in summary:
-        html += "<p>조회 기간: " + e(summary.get("start")) + " ~ " + e(summary.get("end")) + "</p>"
-        html += "<h2>조회된 응답 행 " + e(summary.get("rows")) + "건</h2>"
-        html += "<p>체결수량 양수인 후보: " + e(summary.get("positive_qty_rows")) + "건</p>"
-        html += "<p>인식된 후보 필드: " + e(", ".join(summary.get("fields", []))) + "</p>"
-        html += "<p>연속조회 컨텍스트: " + ("있음" if summary.get("context_present") else "없음") + " (전체 건수는 아직 확정하지 않음)</p>"
-        html += "<p>페이지별 응답 (행 수 / 연속조회 헤더):</p><ul>"
-        for i, page in enumerate(summary.get("pages", []), 1):
-            html += "<li>" + e(i) + "페이지: " + e(page.get("rows")) + "건 / " + e(page.get("flag")) + "</li>"
-        html += "</ul><p>조회 종료 사유: " + e(summary.get("stop", "UNKNOWN")) + "</p>"
-        html += "<p>헤더 F/M을 연속조회 후보 신호로 사용합니다. 컨텍스트 값 존재만으로 다음 페이지가 있다고 판단하지 않습니다. API 세부 규격은 공식 확인 전입니다.</p>"
-        preview = summary.get("preview", [])
-        if preview:
-            html += "<h2>본인 확인용 후보 내역 (최대 10건)</h2><p>주문일 및 API 후보 필드 기준. 미니스탁 실제 내역과 대조하세요. 통화·수수료 및 필드 의미는 검증 전입니다.</p>"
-            for row in preview[:10]:
-                html += "<div style='border-bottom:1px solid #ddd;padding:12px 0'><strong>" + e(row.get("ticker")) + " · " + ("매도" if row.get("side") == "01" else "매수") + "</strong><br>주문일 " + e(row.get("date")) + " · 수량 " + e(row.get("qty")) + " · 가격 " + e(row.get("price")) + "</div>"
-        else:
-            html += "<p>표시 가능한 후보 내역이 없습니다. 빈 응답은 미니스탁 지원 또는 미지원의 확정 근거가 아닙니다.</p>"
-    return html + "<p>응답 성공만으로 미니스탁 연동이 확정되지 않습니다. 개인 거래내역은 공유하지 마세요.</p><a href='/diagnostic'>돌아가기</a></body></html>"
+def shell(body):
+    return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><title>TRADE NOTE</title><style>'+CSS+'</style><main><h1>TRADE NOTE</h1><p class="sub">국내주식 실현손익 달력 · v'+VERSION+'</p>'+body+'</main></html>'
 
+def login_page(message=""):
+    return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 실현손익을 자동 조회합니다.</p><form method="post" action="/login"><label>진단 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 비밀번호와 거래내역은 브라우저 저장소에 저장하지 않음</small></section>')
+
+def dec(value):
+    if value is None or str(value).strip() == "":
+        raise ValueError("missing numeric field")
+    n = Decimal(str(value).strip())
+    if not n.is_finite() or abs(n) > Decimal("1e18"):
+        raise ValueError("invalid numeric field")
+    return n
+
+def optional_num(row, key):
+    try:
+        return dec(row.get(key))
+    except (ValueError, InvalidOperation, TypeError):
+        return None
+
+def date_field(value):
+    return dt.datetime.strptime(str(value), "%Y%m%d").date()
+
+def money(n, signed=False):
+    if n is None:
+        return "—"
+    return ("+" if signed and n > 0 else "") + format(n, ",.0f") + "원"
+
+def qty(n):
+    return format(n, ",f").rstrip("0").rstrip(".") if n % 1 else format(n, ",.0f")
+
+def rate(n):
+    return "—" if n is None else format(n, "+.2f")+"%"
+
+def tone(n):
+    return "gain" if n is not None and n > 0 else "loss" if n is not None and n < 0 else ""
+
+def identity():
+    key, secret, account, product = (os.getenv(k,"").strip() for k in ("KIS_APP_KEY","KIS_APP_SECRET","KIS_CANO","KIS_ACNT_PRDT_CD"))
+    if not key or not secret or not re.fullmatch(r"[0-9]{8}",account) or not re.fullmatch(r"[0-9]{2}",product):
+        raise ValueError("CONFIG_REQUIRED")
+    return key, secret, account, product
+
+def headers_for(key, secret):
+    global TOKEN, TOKEN_UNTIL
+    now = time.monotonic()
+    if not TOKEN or now >= TOKEN_UNTIL:
+        data = request("/oauth2/tokenP",{"Content-Type":"application/json"},payload={"grant_type":"client_credentials","appkey":key,"appsecret":secret})
+        TOKEN = data.get("access_token")
+        if not TOKEN:
+            raise ValueError("AUTH_REJECTED")
+        try:
+            lifetime = min(3600, max(60, int(data.get("expires_in", 3600))-60))
+        except (ValueError, TypeError):
+            lifetime = 300
+        TOKEN_UNTIL = now + lifetime
+    return {"authorization":"Bearer "+TOKEN,"appkey":key,"appsecret":secret,"custtype":"P","Content-Type":"application/json"}
+
+def fetch_pages(endpoint, tr_id, params, headers):
+    rows, seen = [], set()
+    params = dict(params)
+    head = dict(headers, tr_id=tr_id, tr_cont="")
+    for page in range(10):
+        data, flag = request("/uapi/domestic-stock/v1/trading/"+endpoint, head, params=params, with_headers=True)
+        if str(data.get("rt_cd")) != "0":
+            return [], False
+        batch = data.get("output1")
+        if not isinstance(batch, list) or not all(isinstance(x,dict) for x in batch):
+            return [], False
+        rows.extend(batch)
+        if flag in ("D","E"):
+            return rows, True
+        if flag not in ("F","M"):
+            return rows, False
+        nk = str(data.get("ctx_area_nk100") or "")
+        fk = str(data.get("ctx_area_fk100") or "")
+        if not (nk.strip() or fk.strip()) or (nk,fk) in seen:
+            return rows, False
+        seen.add((nk,fk))
+        params.update(CTX_AREA_NK100=nk, CTX_AREA_FK100=fk)
+        head["tr_cont"]="N"
+        time.sleep(0.5)
+    return rows, False
+
+def load_snapshot():
+    key,secret,account,product = identity()
+    head = headers_for(key,secret)
+    today = dt.datetime.now(KST).date()
+    start = today-dt.timedelta(days=29)
+    common = dict(CANO=account,ACNT_PRDT_CD=product,CTX_AREA_FK100="",CTX_AREA_NK100="")
+    dates = dict(INQR_STRT_DT=start.strftime("%Y%m%d"),INQR_END_DT=today.strftime("%Y%m%d"))
+    specs = {
+      "trades": ("inquire-daily-ccld","TTTC0081R",dict(common,**dates,SLL_BUY_DVSN_CD="00",PDNO="",CCLD_DVSN="01",INQR_DVSN="00",INQR_DVSN_3="00",ORD_GNO_BRNO="",ODNO="",INQR_DVSN_1="",EXCG_ID_DVSN_CD="ALL")),
+      "holdings": ("inquire-balance","TTTC8434R",dict(common,AFHR_FLPR_YN="N",OFL_YN="",INQR_DVSN="02",UNPR_DVSN="01",FUND_STTL_ICLD_YN="N",FNCG_AMT_AUTO_RDPT_YN="N",PRCS_DVSN="00")),
+      "profits": ("inquire-period-trade-profit","TTTC8715R",dict(common,**dates,SORT_DVSN="02",CBLC_DVSN="00",PDNO="")),
+      "daily": ("inquire-period-profit","TTTC8708R",dict(common,**dates,SORT_DVSN="00",INQR_DVSN="00",CBLC_DVSN="00",PDNO=""))
+    }
+    out = {"start":start,"end":today,"stamp":dt.datetime.now(KST),"ok":{}}
+    for name,(endpoint,tr_id,params) in specs.items():
+        try:
+            out[name],out["ok"][name] = fetch_pages(endpoint,tr_id,params,head)
+        except Exception:
+            out[name],out["ok"][name] = [],False
+        time.sleep(0.4)
+    return normalize_snapshot(out)
+
+def normalize_snapshot(data):
+    start,end=data["start"],data["end"]
+    trades,holdings,profits,daily=[],[],[],{}
+    seen={}
+    def date(r,key):
+        d=date_field(r.get(key))
+        if not start<=d<=end:
+            raise ValueError("outside requested range")
+        return d
+    def ticker(r):
+        value=str(r.get("pdno","")).strip()
+        if not re.fullmatch(r"[A-Za-z0-9]{6,12}",value):
+            raise ValueError("invalid product")
+        return value
+    def name(r):
+        return str(r.get("prdt_name") or r.get("pdno") or "")[:100]
+    for r in data["trades"]:
+        try:
+            q=dec(r.get("tot_ccld_qty"))
+            if q==0: continue
+            d=date(r,"ord_dt")
+            side=str(r.get("sll_buy_dvsn_cd"))
+            p=dec(r.get("avg_prvs"))
+            if q<0 or p<=0 or side not in ("01","02"): raise ValueError()
+            item=dict(day=d,ticker=ticker(r),name=name(r),side=side,q=q,p=p,t=str(r.get("ord_tmd") or "")[:6])
+            ident=(d,str(r.get("ord_gno_brno") or ""),str(r.get("odno") or ""))
+            if not ident[2]: raise ValueError()
+            if ident in seen:
+                if seen[ident]!=item: data["ok"]["trades"]=False
+                continue
+            seen[ident]=item
+            trades.append(item)
+        except (ValueError,InvalidOperation,TypeError):
+            data["ok"]["trades"]=False
+    for r in data["holdings"]:
+        try:
+            q=dec(r.get("hldg_qty"))
+            if q==0: continue
+            if q<0: raise ValueError()
+            holdings.append(dict(ticker=ticker(r),name=name(r),q=q,avg=optional_num(r,"pchs_avg_pric"),current=optional_num(r,"prpr"),pnl=optional_num(r,"evlu_pfls_amt"),rate=optional_num(r,"evlu_pfls_rt")))
+        except (ValueError,InvalidOperation,TypeError):
+            data["ok"]["holdings"]=False
+    for r in data["profits"]:
+        try:
+            q=dec(r.get("sll_qty"))
+            if q==0: continue
+            if q<0: raise ValueError()
+            profits.append(dict(day=date(r,"trad_dt"),ticker=ticker(r),name=name(r),q=q,avg=optional_num(r,"pchs_unpr"),sell=optional_num(r,"sll_pric"),pnl=dec(r.get("rlzt_pfls")),rate=optional_num(r,"pfls_rt")))
+        except (ValueError,InvalidOperation,TypeError):
+            data["ok"]["profits"]=False
+    for r in data["daily"]:
+        try:
+            d=date(r,"trad_dt")
+            item=dict(pnl=dec(r.get("rlzt_pfls")),rate=optional_num(r,"pfls_rt"))
+            if d in daily:
+                # The API is date-aggregated: duplicate dates are not summed.
+                data["ok"]["daily"]=False
+                continue
+            daily[d]=item
+        except (ValueError,InvalidOperation,TypeError):
+            data["ok"]["daily"]=False
+    return dict(start=start,end=end,stamp=data["stamp"],ok=data["ok"],trades=trades,holdings=holdings,profits=profits,daily=daily)
+
+def snapshot():
+    global CACHE,CACHE_TIME
+    with LOCK:
+        now=time.monotonic()
+        if CACHE is not None and now-CACHE_TIME<120:
+            return CACHE
+        CACHE=load_snapshot()
+        CACHE_TIME=time.monotonic()
+        return CACHE
+
+def render(data):
+    start,end=data["start"],data["end"]
+    ok=data["ok"]
+    body='<div class="row"><small>조회 기준 '+e(data["stamp"].strftime("%Y-%m-%d %H:%M KST"))+'</small><div><a class="btn" href="/app">새로고침</a> <a href="/logout">로그아웃</a></div></div>'
+    body+='<p class="sub">최근 30일 '+e(start)+' ~ '+e(end)+' · 실제 증권사 조회 기준 · 최대 2분 캐시</p>'
+    if not all(ok.values()):
+        labels={"trades":"체결","holdings":"보유잔고","profits":"종목별 손익","daily":"일별 손익"}
+        body+='<p class="warn">일부 조회가 불완전합니다: '+e(", ".join(labels[k] for k,v in ok.items() if not v))+'. 확인되지 않은 값은 확정 손익으로 표시하지 않습니다.</p>'
+    months=sorted({(start.year,start.month),(end.year,end.month)},reverse=True)
+    for y,m in months:
+        body+='<section><h2>'+str(y)+'년 '+str(m)+'월</h2>'
+        ds=[v["pnl"] for d,v in data["daily"].items() if (d.year,d.month)==(y,m)]
+        month_pnl=sum(ds,Decimal(0)) if ok["daily"] and ds else None
+        body+='<small>조회기간 내 실현손익 합계</small><div class="amount '+tone(month_pnl)+'">'+money(month_pnl,True)+'</div>'
+        body+='<div class="cal">'+''.join('<div class="dow '+("sun" if i==0 else "sat" if i==6 else "")+'">'+v+'</div>' for i,v in enumerate("일월화수목금토"))
+        for week in calendar.Calendar(firstweekday=6).monthdatescalendar(y,m):
+            for d in week:
+                if d.month!=m:
+                    body+='<div></div>'; continue
+                count=sum(t["day"]==d for t in data["trades"])
+                pnl=data["daily"].get(d,{}).get("pnl") if ok["daily"] else None
+                color="sun" if d.weekday()==6 else "sat" if d.weekday()==5 else ""
+                body+='<a class="day '+("muted" if not start<=d<=end else "")+'" href="#d'+d.isoformat()+'"><span class="'+color+'">'+str(d.day)+'</span>'
+                if pnl is not None: body+='<small class="'+tone(pnl)+'">'+money(pnl,True)+'</small>'
+                if count: body+='<small>'+str(count)+'건</small>'
+                body+='</a>'
+        body+='</div></section>'
+    body+='<section><h2>날짜별 매매내역</h2>'
+    dates=sorted({t["day"] for t in data["trades"]}|set(data["daily"])|{t["day"] for t in data["profits"]},reverse=True)
+    if not dates: body+='<p class="sub">조회된 기록이 없습니다.</p>'
+    for d in dates:
+        day=data["daily"].get(d,{}) if ok["daily"] else {}
+        p=day.get("pnl")
+        body+='<div class="line" id="d'+d.isoformat()+'"><div class="row"><strong>'+e(d)+'</strong><strong class="'+tone(p)+'">'+money(p,True)+' · '+rate(day.get("rate"))+'</strong></div>'
+        for t in sorted((t for t in data["trades"] if t["day"]==d),key=lambda t:t["t"]):
+            body+='<div class="row"><span>'+e(t["name"])+' · '+("매수" if t["side"]=="02" else "매도")+'</span><small>'+qty(t["q"])+'주 × '+money(t["p"])+'</small></div>'
+        for t in (t for t in data["profits"] if t["day"]==d):
+            body+='<p><strong>'+e(t["name"])+' 실현손익</strong> <span class="'+tone(t["pnl"])+'">'+money(t["pnl"],True)+' · '+rate(t["rate"])+'</span><br><small>매입단가 '+money(t["avg"])+' → 매도가 '+money(t["sell"])+' · '+qty(t["q"])+'주</small></p>'
+        body+='</div>'
+    body+='</section><section><h2>보유 종목</h2>'
+    if not data["holdings"]: body+='<p class="sub">조회된 보유 종목이 없습니다.</p>'
+    for h in data["holdings"]:
+        body+='<div class="line"><div class="row"><strong>'+e(h["name"])+'</strong><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+' · '+rate(h["rate"])+'</strong></div><small>'+qty(h["q"])+'주 · 평균 매입가 '+money(h["avg"])+' · 현재가 '+money(h["current"])+'</small></div>'
+    body+='</section><footer>실현손익과 수익률은 증권사 제공값이며 평가손익과 구분합니다. 월간 합계는 최근 30일 조회 범위에 한정됩니다. 거래내역은 주문별 누적 체결행이며 개별 체결 횟수와 다를 수 있습니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 앱 진입 시 조회하고 최대 2분 캐시합니다. 백그라운드 예약 조회는 아직 제공하지 않습니다. 비밀번호·거래내역을 브라우저 저장소 또는 파일에 저장하지 않습니다.</footer>'
+    return shell(body)
+
+def valid_session(cookie_header):
+    try:
+        jar=SimpleCookie();jar.load(cookie_header or "")
+        token=jar["tn_session"].value
+        with SESSION_LOCK:
+            expiry=SESSIONS.get(token,0)
+            return token if expiry>time.monotonic() else None
+    except Exception:
+        return None
+
+def create_session():
+    with SESSION_LOCK:
+        now=time.monotonic()
+        for k in list(SESSIONS):
+            if SESSIONS[k]<=now: SESSIONS.pop(k,None)
+        if len(SESSIONS)>=10: SESSIONS.pop(next(iter(SESSIONS)))
+        token=secrets.token_urlsafe(32)
+        SESSIONS[token]=now+1800
+        return token
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-    def reply(self, status, content, mime="text/html; charset=utf-8"):
-        data = content.encode()
+    def log_message(self,*args): pass
+    def reply(self,status,content="",cookie=None,location=None,mime="text/html; charset=utf-8"):
+        raw=content.encode()
         self.send_response(status)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Type",mime)
+        self.send_header("Content-Length",str(len(raw)))
+        self.send_header("Cache-Control","no-store, private")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Strict-Transport-Security","max-age=31536000")
+        if cookie: self.send_header("Set-Cookie",cookie)
+        if location: self.send_header("Location",location)
         self.end_headers()
-        self.wfile.write(data)
+        if raw: self.wfile.write(raw)
     def do_GET(self):
-        path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
-        if path == "/health":
-            self.reply(200, "OK", "text/plain")
-        elif path in ("/", "/diagnostic", "/index.html"):
-            self.reply(200, FORM)
-        else:
-            self.reply(404, "Not found", "text/plain")
-    def do_POST(self):
-        global last_attempt
-        if urllib.parse.urlsplit(self.path).path.rstrip("/") != "/probe":
-            self.reply(404, "Not found", "text/plain")
-            return
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            n = -1
-        if not 0 < n <= 2048:
-            self.reply(400, "Invalid request", "text/plain")
-            return
-        password = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", errors="replace")).get("password", [""])[0]
-        expected = os.getenv("TRADE_NOTE_DIAG_KEY", "")
-        if len(expected) < 24 or not hmac.compare_digest(password.encode(), expected.encode()):
-            self.reply(403, "Forbidden", "text/plain")
-            return
-        if not LOCK.acquire(blocking=False):
-            self.reply(429, "A test is already running", "text/plain")
-            return
-        try:
-            now = time.monotonic()
-            if last_attempt and now - last_attempt < 120:
-                self.reply(429, "Diagnostic rate limit: 120 seconds", "text/plain")
-                return
-            last_attempt = now
-            try:
-                result = subprocess.run([sys.executable, "-B", "kis_probe.py", "--private-preview"], capture_output=True, text=True, timeout=60, check=False)
-                allowed = {"CONFIG_REQUIRED", "AUTH_OK", "AUTH_REJECTED", "QUERY_REJECTED", "QUERY_RESPONSE_SCHEMA_UNCONFIRMED", "QUERY_ACCEPTED", "AUTH_HTTP_ERROR", "READ_ONLY_QUERY_HTTP_ERROR", "AUTH_FAILED", "READ_ONLY_QUERY_FAILED"}
-                safe = [line.split(":")[0].split(" ")[0] for line in result.stdout.splitlines()]
-                status = "\n".join(x for x in safe if x in allowed) or "DIAGNOSTIC_FAILED"
-                summary = {}
-                for line in result.stdout.splitlines():
-                    if line.startswith("SUMMARY_JSON "):
-                        summary = json.loads(line[len("SUMMARY_JSON "):])
-            except Exception:
-                status = "DIAGNOSTIC_FAILED"
-                summary = {}
-            self.reply(200, render_result(status, summary))
-        finally:
-            LOCK.release()
-
-def compare_readonly_queries():
-    import datetime as dt
-    import re
-    import urllib.error
-    from kis_probe import request
-    key, secret, account, product = (os.getenv(k, "").strip() for k in
-        ("KIS_APP_KEY", "KIS_APP_SECRET", "KIS_CANO", "KIS_ACNT_PRDT_CD"))
-    if not key or not secret or not re.fullmatch(r"[0-9]{8}", account) or not re.fullmatch(r"[0-9]{2}", product):
-        return {"auth": "CONFIG_REQUIRED", "tests": []}
-    try:
-        auth = request("/oauth2/tokenP", {"Content-Type": "application/json"},
-                       payload={"grant_type": "client_credentials", "appkey": key, "appsecret": secret})
-        token = auth.get("access_token")
+        path=urlsplit(self.path).path.rstrip("/") or "/"
+        if path=="/health":
+            self.reply(200,"OK",mime="text/plain");return
+        token=valid_session(self.headers.get("Cookie"))
+        if path=="/logout":
+            with SESSION_LOCK:
+                if token: SESSIONS.pop(token,None)
+            self.reply(303,cookie="tn_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",location="/");return
+        if path not in ("/","/app","/diagnostic","/index.html"):
+            self.reply(404,"Not found",mime="text/plain");return
         if not token:
-            return {"auth": "REJECTED", "tests": []}
+            self.reply(200,login_page());return
+        try:
+            self.reply(200,render(snapshot()))
+        except Exception:
+            self.reply(503,shell('<section><p>조회 실패. 잠시 후 다시 조회하세요.</p><a href="/app">다시 조회</a></section>'))
+    def do_POST(self):
+        global LAST_LOGIN
+        if urlsplit(self.path).path.rstrip("/") not in ("/login","/probe"):
+            self.reply(404,"Not found");return
+        try: n=int(self.headers.get("Content-Length","0"))
+        except ValueError: n=0
+        if not 0<n<=2048:
+            self.reply(400,login_page("잘못된 요청"));return
+        p=parse_qs(self.rfile.read(n).decode("utf-8",errors="replace")).get("password",[""])[0]
+        expected=os.getenv("TRADE_NOTE_DIAG_KEY","")
+        with SESSION_LOCK:
+            now=time.monotonic()
+            if LAST_LOGIN and now-LAST_LOGIN<2:
+                self.reply(429,login_page("잠시 후 다시 시도하세요."));return
+            LAST_LOGIN=now
+        if len(expected)<24 or not hmac.compare_digest(p.encode(),expected.encode()):
+            self.reply(403,login_page("비밀번호를 확인하세요."));return
+        token=create_session()
+        self.reply(303,cookie="tn_session="+token+"; Max-Age=1800; Path=/; Secure; HttpOnly; SameSite=Strict",location="/app")
+
+def startup_check():
+    try:
+        deadline=dt.datetime.fromisoformat(os.getenv("TRADE_NOTE_DIAG_RUN_UNTIL",""))
+        if not 0<(deadline-dt.datetime.now(dt.timezone.utc)).total_seconds()<=900: return
+        marker="/tmp/tn-startup-"+str(int(deadline.timestamp()))
+        fd=os.open(marker,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
+    except (OSError,ValueError,TypeError): return
+    try:
+        data=snapshot()
+        html=render(data)
+        print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000}),flush=True)
     except Exception:
-        return {"auth": "FAILED", "tests": []}
-    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
-    common = {"CANO": account, "ACNT_PRDT_CD": product}
-    dates = dict(INQR_STRT_DT=(today-dt.timedelta(days=29)).strftime("%Y%m%d"), INQR_END_DT=today.strftime("%Y%m%d"))
-    cursor = dict(CTX_AREA_FK100="", CTX_AREA_NK100="")
-    order = dict(common, **dates, **cursor, SLL_BUY_DVSN_CD="00", PDNO="", CCLD_DVSN="01",
-                 INQR_DVSN="00", INQR_DVSN_3="00", ORD_GNO_BRNO="", ODNO="", INQR_DVSN_1="", EXCG_ID_DVSN_CD="ALL")
-    balance = dict(common, **cursor, AFHR_FLPR_YN="N", OFL_YN="", INQR_DVSN="02", UNPR_DVSN="01",
-                   FUND_STTL_ICLD_YN="N", FNCG_AMT_AUTO_RDPT_YN="N", PRCS_DVSN="00")
-    profit = dict(common, **dates, **cursor, SORT_DVSN="02", CBLC_DVSN="00", PDNO="")
-    path = "/uapi/domestic-stock/v1/trading/"
-    tests = [
-        ("kr_fills_all", "inquire-daily-ccld", "TTTC0081R", order, "output1"),
-        ("kr_holdings", "inquire-balance", "TTTC8434R", balance, "output1"),
-        ("kr_realized_profit", "inquire-period-trade-profit", "TTTC8715R", profit, "output1"),
-    ]
-    outcomes = []
-    for label, endpoint, tr_id, params, field in tests:
-        outcome = {"test": label}
-        try:
-            headers = {"authorization": "Bearer " + token, "appkey": key, "appsecret": secret,
-                       "tr_id": tr_id, "custtype": "P", "Content-Type": "application/json", "tr_cont": ""}
-            data, flag = request(path+endpoint, headers, params=params, with_headers=True)
-            outcome["status"] = "ACCEPTED" if str(data.get("rt_cd")) == "0" else "REJECTED"
-            code = str(data.get("msg_cd") or "")
-            if re.fullmatch(r"[A-Z]{2,6}[0-9]{2,8}", code):
-                outcome["code"] = code
-            # Error diagnostics are derived from fixed terms only; never log raw messages.
-            msg = str(data.get("msg1") or "").replace(" ", "")
-            groups = {
-                "DATE_RANGE": ("조회기간", "조회일자", "시작일", "종료일", "기간초과", "일자"),
-                "MARKET": ("거래소", "거래시장", "국가코드"),
-                "SERVICE_REGISTRATION": ("거래신청", "서비스신청", "해외증권", "미신청", "등록"),
-                "ACCOUNT_OR_PERMISSION": ("계좌", "권한", "접근", "거래불가"),
-                "PRODUCT_TYPE": ("상품유형", "상품코드", "상품구분"),
-                "INPUT_VALUE": ("입력", "필수", "파라미터", "구분코드"),
-                "NO_DATA": ("내역없", "데이터없", "조회자료없", "조회내역이없"),
-                "RESERVATION": ("예약주문", "예약매매"),
-            }
-            if outcome["status"] == "REJECTED":
-                outcome["error_categories"] = [name for name, terms in groups.items() if any(term in msg for term in terms)]
-            if outcome["status"] == "ACCEPTED":
-                rows = data.get(field)
-                outcome["rows"] = len(rows) if isinstance(rows, list) else None
-                outcome["list_counts"] = {name: len(data[name]) for name in ("output", "output1", "output2", "output3") if isinstance(data.get(name), list)}
-                outcome["object_fields"] = [name for name in ("output", "output1", "output2", "output3") if isinstance(data.get(name), dict) and data[name]]
-                if label in ("kr_fills_all", "kr_holdings") and isinstance(rows, list):
-                    from decimal import Decimal, InvalidOperation
-                    qty_field = "tot_ccld_qty" if label == "kr_fills_all" else "hldg_qty"
-                    positive = 0
-                    buy = 0
-                    sell = 0
-                    for row in rows:
-                        try:
-                            if isinstance(row, dict) and Decimal(str(row.get(qty_field, "0"))) > 0:
-                                positive += 1
-                                buy += int(row.get("sll_buy_dvsn_cd") == "02")
-                                sell += int(row.get("sll_buy_dvsn_cd") == "01")
-                        except (InvalidOperation, ValueError):
-                            pass
-                    outcome["positive_quantity_rows"] = positive
-                    if label == "kr_fills_all":
-                        outcome["buy_rows"] = buy
-                        outcome["sell_rows"] = sell
-                # No values are returned to logs: only whether recognized summary fields are populated.
-                if label.endswith("_summary"):
-                    from decimal import Decimal, InvalidOperation
-                    raw = data.get("output3")
-                    fields = ("pchs_amt_smtl_amt", "evlu_amt_smtl_amt", "tot_evlu_pfls_amt",
-                              "tot_dncl_amt", "tot_asst_amt", "tot_asst_amt2",
-                              "wcrc_evlu_amt_smtl", "tot_frcr_cblc_smtl")
-                    states = {}
-                    for name in fields:
-                        if not isinstance(raw, dict) or name not in raw:
-                            continue
-                        try:
-                            number = Decimal(str(raw[name]).strip())
-                            states[name] = ("NONZERO" if number != 0 else "ZERO") if number.is_finite() else "UNAVAILABLE"
-                        except (InvalidOperation, ValueError):
-                            states[name] = "UNAVAILABLE"
-                    outcome["summary_field_states"] = states
-                if label.startswith("reservation_") and isinstance(rows, list):
-                    from decimal import Decimal, InvalidOperation
-                    positive = 0
-                    for row in rows:
-                        try:
-                            if isinstance(row, dict) and Decimal(str(row.get("ft_ccld_qty", "0"))) > 0:
-                                positive += 1
-                        except (InvalidOperation, ValueError):
-                            pass
-                    outcome["positive_fill_quantity_rows"] = positive
-                outcome["continuation"] = flag if flag in ("F", "M", "D", "E") else "OTHER"
-        except urllib.error.HTTPError as error:
-            outcome.update(status="HTTP_ERROR", http=error.code)
-        except Exception:
-            outcome["status"] = "FAILED"
-        outcomes.append(outcome)
-        time.sleep(0.6)
-    return {"auth": "OK", "tests": outcomes}
+        print("TRADE_NOTE_APP_CHECK FAILED",flush=True)
 
-
-def run_authorized_startup_diagnostic():
-    """Short-lived opt-in diagnostic. Logs only aggregate counts, never records."""
-    import datetime as dt
-    import hashlib
-    deadline = os.getenv("TRADE_NOTE_DIAG_RUN_UNTIL", "")
-    try:
-        until = dt.datetime.fromisoformat(deadline)
-        seconds = (until - dt.datetime.now(dt.timezone.utc)).total_seconds()
-        if not 0 < seconds <= 900:
-            return
-    except (ValueError, TypeError):
-        return
-    marker = "/tmp/trade-note-diag-" + hashlib.sha256(deadline.encode()).hexdigest()[:20]
-    try:
-        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-    except OSError:
-        return
-    global last_attempt
-    with LOCK:
-        last_attempt = time.monotonic()
-        print("TRADE_NOTE_AGGREGATE_DIAG START", flush=True)
-        try:
-            report = compare_readonly_queries()
-            print("TRADE_NOTE_COMPARE_DIAG RESULT " + json.dumps(report), flush=True)
-        except Exception:
-            print("TRADE_NOTE_AGGREGATE_DIAG FAILED", flush=True)
-
-
-if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler)
-    threading.Thread(target=run_authorized_startup_diagnostic, daemon=True).start()
+if __name__=="__main__":
+    server=ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),Handler)
+    threading.Thread(target=startup_check,daemon=True).start()
     server.serve_forever()
