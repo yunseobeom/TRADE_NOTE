@@ -12,12 +12,12 @@ from html import escape
 
 LOCK = threading.Lock()
 last_attempt = 0.0
-FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.4)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
+FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.5)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
 
 def render_result(status, summary):
     def e(value):
         return escape(str(value))
-    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.4</p>"""
+    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.5</p>"""
     html = head + "<pre>" + e(status) + "</pre>"
     if "QUERY_ACCEPTED" in status.splitlines() and isinstance(summary, dict) and "rows" in summary:
         html += "<p>조회 기간: " + e(summary.get("start")) + " ~ " + e(summary.get("end")) + "</p>"
@@ -104,6 +104,61 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             LOCK.release()
 
+def compare_readonly_queries():
+    import datetime as dt
+    import re
+    import urllib.error
+    from kis_probe import request
+    key, secret, account, product = (os.getenv(k, "").strip() for k in
+        ("KIS_APP_KEY", "KIS_APP_SECRET", "KIS_CANO", "KIS_ACNT_PRDT_CD"))
+    if not key or not secret or not re.fullmatch(r"[0-9]{8}", account) or not re.fullmatch(r"[0-9]{2}", product):
+        return {"auth": "CONFIG_REQUIRED", "tests": []}
+    try:
+        auth = request("/oauth2/tokenP", {"Content-Type": "application/json"},
+                       payload={"grant_type": "client_credentials", "appkey": key, "appsecret": secret})
+        token = auth.get("access_token")
+        if not token:
+            return {"auth": "REJECTED", "tests": []}
+    except Exception:
+        return {"auth": "FAILED", "tests": []}
+    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
+    common = {"CANO": account, "ACNT_PRDT_CD": product}
+    order = dict(common, PDNO="%", ORD_STRT_DT=(today-dt.timedelta(days=29)).strftime("%Y%m%d"),
+                 ORD_END_DT=today.strftime("%Y%m%d"), SLL_BUY_DVSN="00", CCLD_NCCS_DVSN="00",
+                 OVRS_EXCG_CD="%", SORT_SQN="DS", ORD_DT="", ORD_GNO_BRNO="", ODNO="",
+                 CTX_AREA_NK200="", CTX_AREA_FK200="")
+    path = "/uapi/overseas-stock/v1/trading/"
+    tests = [
+        ("orders_all_markets", "inquire-ccnl", "TTTS3035R", order, "output"),
+        ("orders_nasdaq", "inquire-ccnl", "TTTS3035R", dict(order, OVRS_EXCG_CD="NASD"), "output"),
+        ("orders_nyse", "inquire-ccnl", "TTTS3035R", dict(order, OVRS_EXCG_CD="NYSE"), "output"),
+        ("balance_nasdaq", "inquire-balance", "TTTS3012R", dict(common, OVRS_EXCG_CD="NASD", TR_CRCY_CD="USD", CTX_AREA_FK200="", CTX_AREA_NK200=""), "output1"),
+        ("period_history_candidate", "inquire-period-trans", "CTOS4001R", dict(common, OVRS_EXCG_CD="NASD", PDNO="", INQR_STRT_DT=order["ORD_STRT_DT"], INQR_END_DT=order["ORD_END_DT"], WCRC_FRCR_DVSN_CD="02", CTX_AREA_FK200="", CTX_AREA_NK200=""), "output1"),
+    ]
+    outcomes = []
+    for label, endpoint, tr_id, params, field in tests:
+        outcome = {"test": label}
+        try:
+            headers = {"authorization": "Bearer " + token, "appkey": key, "appsecret": secret,
+                       "tr_id": tr_id, "custtype": "P", "Content-Type": "application/json", "tr_cont": ""}
+            data, flag = request(path+endpoint, headers, params=params, with_headers=True)
+            outcome["status"] = "ACCEPTED" if str(data.get("rt_cd")) == "0" else "REJECTED"
+            code = str(data.get("msg_cd") or "")
+            if re.fullmatch(r"[A-Z]{2,6}[0-9]{2,8}", code):
+                outcome["code"] = code
+            if outcome["status"] == "ACCEPTED":
+                rows = data.get(field)
+                outcome["rows"] = len(rows) if isinstance(rows, list) else None
+                outcome["continuation"] = flag if flag in ("F", "M", "D", "E") else "OTHER"
+        except urllib.error.HTTPError as error:
+            outcome.update(status="HTTP_ERROR", http=error.code)
+        except Exception:
+            outcome["status"] = "FAILED"
+        outcomes.append(outcome)
+        time.sleep(0.6)
+    return {"auth": "OK", "tests": outcomes}
+
+
 def run_authorized_startup_diagnostic():
     """Short-lived opt-in diagnostic. Logs only aggregate counts, never records."""
     import datetime as dt
@@ -127,25 +182,8 @@ def run_authorized_startup_diagnostic():
         last_attempt = time.monotonic()
         print("TRADE_NOTE_AGGREGATE_DIAG START", flush=True)
         try:
-            result = subprocess.run([sys.executable, "-B", "kis_probe.py"],
-                                    capture_output=True, text=True, timeout=60, check=False)
-            allowed = {"CONFIG_REQUIRED", "AUTH_OK", "AUTH_REJECTED", "QUERY_REJECTED",
-                       "QUERY_RESPONSE_SCHEMA_UNCONFIRMED", "QUERY_ACCEPTED", "AUTH_HTTP_ERROR",
-                       "READ_ONLY_QUERY_HTTP_ERROR", "AUTH_FAILED", "READ_ONLY_QUERY_FAILED"}
-            statuses = []
-            aggregate = {}
-            for line in result.stdout.splitlines():
-                status = line.split(":")[0].split(" ")[0]
-                if status in allowed:
-                    statuses.append(status)
-                if line.startswith("SUMMARY_JSON "):
-                    data = json.loads(line[len("SUMMARY_JSON "):])
-                    aggregate = {"rows": int(data["rows"]),
-                                 "positive_qty_rows": int(data["positive_qty_rows"]),
-                                 "pages": [{"rows": int(x["rows"]), "flag": x["flag"] if x["flag"] in ("F", "M", "D", "E") else "ABSENT_OR_OTHER"}
-                                           for x in data.get("pages", [])[:3]],
-                                 "stop": data.get("stop") if data.get("stop") in ("END_FLAG", "NO_RECOGNIZED_CONTINUATION_FLAG", "CURSOR_MISSING_OR_REPEATED", "PAGE_LIMIT", "CONTINUATION_REQUEST_FAILED", "CONTINUATION_REJECTED", "CONTINUATION_SCHEMA_UNKNOWN") else "UNKNOWN"}
-            print("TRADE_NOTE_AGGREGATE_DIAG RESULT " + json.dumps({"statuses": statuses, "exit": result.returncode, "aggregate": aggregate}), flush=True)
+            report = compare_readonly_queries()
+            print("TRADE_NOTE_COMPARE_DIAG RESULT " + json.dumps(report), flush=True)
         except Exception:
             print("TRADE_NOTE_AGGREGATE_DIAG FAILED", flush=True)
 
