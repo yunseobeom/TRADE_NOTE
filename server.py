@@ -12,12 +12,12 @@ from html import escape
 
 LOCK = threading.Lock()
 last_attempt = 0.0
-FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.7)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
+FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.8)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
 
 def render_result(status, summary):
     def e(value):
         return escape(str(value))
-    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.7</p>"""
+    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.8</p>"""
     html = head + "<pre>" + e(status) + "</pre>"
     if "QUERY_ACCEPTED" in status.splitlines() and isinstance(summary, dict) and "rows" in summary:
         html += "<p>조회 기간: " + e(summary.get("start")) + " ~ " + e(summary.get("end")) + "</p>"
@@ -141,11 +141,17 @@ def compare_readonly_queries():
     profit = dict(common, OVRS_EXCG_CD="NASD", NATN_CD="", CRCY_CD="USD", PDNO="",
                   INQR_STRT_DT=order["ORD_STRT_DT"], INQR_END_DT=order["ORD_END_DT"],
                   WCRC_FRCR_DVSN_CD="02", CTX_AREA_FK200="", CTX_AREA_NK200="")
+    # KIS order_resv_list documents 02 as ministock, but its chk example
+    # describes it differently. Compare both documented filters without assuming fills.
+    reserved = dict(common, INQR_STRT_DT=order["ORD_STRT_DT"], INQR_END_DT=order["ORD_END_DT"],
+                    INQR_DVSN_CD="02", OVRS_EXCG_CD="NASD", PRDT_TYPE_CD="",
+                    CTX_AREA_FK200="", CTX_AREA_NK200="")
     tests = [
-        ("ministock_present_balance", "inquire-present-balance", "CTRP6504R", present, "output1"),
-        ("ministock_settlement_balance", "inquire-paymt-stdr-balance", "CTRP6010R", settlement, "output1"),
-        ("official_period_history", "inquire-period-trans", "CTOS4001R", period, "output1"),
-        ("official_period_profit", "inquire-period-profit", "TTTS3039R", profit, "output1"),
+        ("reservation_filter_02_nasdaq", "order-resv-list", "TTTT3039R", reserved, "output"),
+        ("reservation_filter_00_nasdaq", "order-resv-list", "TTTT3039R", dict(reserved, INQR_DVSN_CD="00"), "output"),
+        ("reservation_filter_02_nyse", "order-resv-list", "TTTT3039R", dict(reserved, OVRS_EXCG_CD="NYSE"), "output"),
+        ("ministock_present_summary", "inquire-present-balance", "CTRP6504R", present, "output1"),
+        ("ministock_settlement_summary", "inquire-paymt-stdr-balance", "CTRP6010R", settlement, "output1"),
     ]
     outcomes = []
     for label, endpoint, tr_id, params, field in tests:
@@ -163,6 +169,33 @@ def compare_readonly_queries():
                 outcome["rows"] = len(rows) if isinstance(rows, list) else None
                 outcome["list_counts"] = {name: len(data[name]) for name in ("output", "output1", "output2", "output3") if isinstance(data.get(name), list)}
                 outcome["object_fields"] = [name for name in ("output", "output1", "output2", "output3") if isinstance(data.get(name), dict) and data[name]]
+                # No values are returned to logs: only whether recognized summary fields are populated.
+                if label.endswith("_summary"):
+                    from decimal import Decimal, InvalidOperation
+                    raw = data.get("output3")
+                    fields = ("pchs_amt_smtl_amt", "evlu_amt_smtl_amt", "tot_evlu_pfls_amt",
+                              "tot_dncl_amt", "tot_asst_amt", "tot_asst_amt2",
+                              "wcrc_evlu_amt_smtl", "tot_frcr_cblc_smtl")
+                    states = {}
+                    for name in fields:
+                        if not isinstance(raw, dict) or name not in raw:
+                            continue
+                        try:
+                            number = Decimal(str(raw[name]).strip())
+                            states[name] = ("NONZERO" if number != 0 else "ZERO") if number.is_finite() else "UNAVAILABLE"
+                        except (InvalidOperation, ValueError):
+                            states[name] = "UNAVAILABLE"
+                    outcome["summary_field_states"] = states
+                if label.startswith("reservation_") and isinstance(rows, list):
+                    from decimal import Decimal, InvalidOperation
+                    positive = 0
+                    for row in rows:
+                        try:
+                            if isinstance(row, dict) and Decimal(str(row.get("ft_ccld_qty", "0"))) > 0:
+                                positive += 1
+                        except (InvalidOperation, ValueError):
+                            pass
+                    outcome["positive_fill_quantity_rows"] = positive
                 outcome["continuation"] = flag if flag in ("F", "M", "D", "E") else "OTHER"
         except urllib.error.HTTPError as error:
             outcome.update(status="HTTP_ERROR", http=error.code)
