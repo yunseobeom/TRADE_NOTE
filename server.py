@@ -12,12 +12,12 @@ from html import escape
 
 LOCK = threading.Lock()
 last_attempt = 0.0
-FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.6)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
+FORM = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE | KIS diagnostic</title><body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:16px"><h1>TRADE NOTE</h1><p>KIS 읽기 전용 연결 테스트 (실험용 · v0.1.7)</p><p>비밀번호 인증 후 최근 30일 조회 건수 (최대 3페이지)와 최대 10건의 후보 내역을 화면에서만 확인합니다. 거래내역을 저장하지 않으며 주문은 실행하지 않습니다.</p><form method="post" action="/probe"><label>진단 비밀번호 <input name="password" type="password" required autocomplete="off"></label><p><button>계좌 조회 테스트</button></p></form></body></html>"""
 
 def render_result(status, summary):
     def e(value):
         return escape(str(value))
-    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.6</p>"""
+    head = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TRADE NOTE 진단</title><body style="font:16px system-ui;max-width:640px;margin:32px auto;padding:16px"><h1>TRADE NOTE</h1><p>연동 진단 v0.1.7</p>"""
     html = head + "<pre>" + e(status) + "</pre>"
     if "QUERY_ACCEPTED" in status.splitlines() and isinstance(summary, dict) and "rows" in summary:
         html += "<p>조회 기간: " + e(summary.get("start")) + " ~ " + e(summary.get("end")) + "</p>"
@@ -132,12 +132,20 @@ def compare_readonly_queries():
                   INQR_END_DT=order["ORD_END_DT"], WCRC_FRCR_DVSN_CD="01",
                   CTX_AREA_FK100="", CTX_AREA_NK100="", CTX_AREA_FK200="", CTX_AREA_NK200="")
     present = dict(common, WCRC_FRCR_DVSN_CD="02", NATN_CD="000", TR_MKET_CD="00", INQR_DVSN_CD="00")
+    # Parameter names verified against koreainvestment/open-trading-api examples_llm.
+    period = dict(common, ERLM_STRT_DT=order["ORD_STRT_DT"], ERLM_END_DT=order["ORD_END_DT"],
+                  OVRS_EXCG_CD="NAS", PDNO="", SLL_BUY_DVSN_CD="00", LOAN_DVSN_CD="",
+                  CTX_AREA_FK100="", CTX_AREA_NK100="")
+    present = dict(common, WCRC_FRCR_DVSN_CD="01", NATN_CD="000", TR_MKET_CD="00", INQR_DVSN_CD="02")
+    settlement = dict(common, BASS_DT=today.strftime("%Y%m%d"), WCRC_FRCR_DVSN_CD="01", INQR_DVSN_CD="02")
+    profit = dict(common, OVRS_EXCG_CD="NASD", NATN_CD="", CRCY_CD="USD", PDNO="",
+                  INQR_STRT_DT=order["ORD_STRT_DT"], INQR_END_DT=order["ORD_END_DT"],
+                  WCRC_FRCR_DVSN_CD="02", CTX_AREA_FK200="", CTX_AREA_NK200="")
     tests = [
-        ("orders_blank_filters", "inquire-ccnl", "TTTS3035R", dict(order, PDNO="", OVRS_EXCG_CD=""), "output"),
-        ("present_balance_all", "inquire-present-balance", "CTRP6504R", present, "output1"),
-        ("present_balance_us", "inquire-present-balance", "CTRP6504R", dict(present, NATN_CD="840"), "output1"),
-        ("period_history_krw", "inquire-period-trans", "CTOS4001R", period, "output1"),
-        ("period_history_usd", "inquire-period-trans", "CTOS4001R", dict(period, WCRC_FRCR_DVSN_CD="02"), "output1"),
+        ("ministock_present_balance", "inquire-present-balance", "CTRP6504R", present, "output1"),
+        ("ministock_settlement_balance", "inquire-paymt-stdr-balance", "CTRP6010R", settlement, "output1"),
+        ("official_period_history", "inquire-period-trans", "CTOS4001R", period, "output1"),
+        ("official_period_profit", "inquire-period-profit", "TTTS3039R", profit, "output1"),
     ]
     outcomes = []
     for label, endpoint, tr_id, params, field in tests:
@@ -154,6 +162,7 @@ def compare_readonly_queries():
                 rows = data.get(field)
                 outcome["rows"] = len(rows) if isinstance(rows, list) else None
                 outcome["list_counts"] = {name: len(data[name]) for name in ("output", "output1", "output2", "output3") if isinstance(data.get(name), list)}
+                outcome["object_fields"] = [name for name in ("output", "output1", "output2", "output3") if isinstance(data.get(name), dict) and data[name]]
                 outcome["continuation"] = flag if flag in ("F", "M", "D", "E") else "OTHER"
         except urllib.error.HTTPError as error:
             outcome.update(status="HTTP_ERROR", http=error.code)
