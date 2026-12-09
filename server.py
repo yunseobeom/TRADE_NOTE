@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -138,6 +138,7 @@ def load_snapshot():
 def normalize_snapshot(data):
     start,end=data["start"],data["end"]
     trades,holdings,profits,daily=[],[],[],{}
+    all_profit_rows=[]
     seen={}
     def date(r,key):
         d=date_field(r.get(key))
@@ -180,15 +181,16 @@ def normalize_snapshot(data):
     for r in data["profits"]:
         try:
             q=dec(r.get("sll_qty"))
-            if q==0: continue
             if q<0: raise ValueError()
-            profits.append(dict(day=date(r,"trad_dt"),ticker=ticker(r),name=name(r),q=q,avg=optional_num(r,"pchs_unpr"),sell=optional_num(r,"sll_pric"),pnl=dec(r.get("rlzt_pfls")),rate=optional_num(r,"pfls_rt")))
+            item=dict(day=date(r,"trad_dt"),ticker=ticker(r),name=name(r),q=q,avg=optional_num(r,"pchs_unpr"),sell=optional_num(r,"sll_pric"),pnl=dec(r.get("rlzt_pfls")),rate=optional_num(r,"pfls_rt"),buy_qty=optional_num(r,"buy_qty"),buy_amt=optional_num(r,"buy_amt"),sell_amt=optional_num(r,"sll_amt"),fee=optional_num(r,"fee"),tax=optional_num(r,"tl_tax"),interest=optional_num(r,"loan_int"))
+            all_profit_rows.append(item)
+            if q>0: profits.append(item)
         except (ValueError,InvalidOperation,TypeError):
             data["ok"]["profits"]=False
     for r in data["daily"]:
         try:
             d=date(r,"trad_dt")
-            item=dict(pnl=dec(r.get("rlzt_pfls")),rate=optional_num(r,"pfls_rt"))
+            item=dict(pnl=dec(r.get("rlzt_pfls")),rate=optional_num(r,"pfls_rt"),fee=optional_num(r,"fee"),tax=optional_num(r,"tl_tax"),interest=optional_num(r,"loan_int"),buy_amt=optional_num(r,"buy_amt"),sell_amt=optional_num(r,"sll_amt"))
             if d in daily:
                 # The API is date-aggregated: duplicate dates are not summed.
                 data["ok"]["daily"]=False
@@ -196,7 +198,7 @@ def normalize_snapshot(data):
             daily[d]=item
         except (ValueError,InvalidOperation,TypeError):
             data["ok"]["daily"]=False
-    return dict(start=start,end=end,stamp=data["stamp"],ok=data["ok"],trades=trades,holdings=holdings,profits=profits,daily=daily)
+    return dict(start=start,end=end,stamp=data["stamp"],ok=data["ok"],trades=trades,holdings=holdings,profits=profits,daily=daily,all_profit_rows=all_profit_rows)
 
 def snapshot():
     global CACHE,CACHE_TIME
@@ -219,7 +221,8 @@ def diagnostic_report(data):
     trades = [normalize(t) for t in data["trades"]]
     holdings = [normalize(t) for t in data["holdings"]]
     profits = [normalize(t) for t in data["profits"]]
-    dates = sorted({t["day"] for t in trades} | set(data["daily"]) | {p["day"] for p in profits})
+    all_items = [normalize(t) for t in data["all_profit_rows"]]
+    dates = sorted({t["day"] for t in trades} | set(data["daily"]) | {p["day"] for p in all_items})
     per_day = []
     for day in dates:
         ts = [t for t in trades if t["day"] == day]
@@ -228,21 +231,33 @@ def diagnostic_report(data):
         pnl = reported.get("pnl")
         details = sum((p["pnl"] for p in ps), Decimal(0))
         delta = pnl-details if pnl is not None and data["ok"]["daily"] and data["ok"]["profits"] else None
+        full = [p for p in all_items if p["day"]==day]
+        non_sales = [p for p in full if p["q"]==0]
+        all_total = sum((p["pnl"] for p in full),Decimal(0)) if data["ok"]["profits"] else None
+        all_delta = pnl-all_total if pnl is not None and all_total is not None and data["ok"]["daily"] else None
+        def total_field(rows,key):
+            return sum((p[key] for p in rows),Decimal(0)) if all(p.get(key) is not None for p in rows) else None
+        non_sale_fee = total_field(non_sales,"fee")
+        non_sale_pnl = total_field(non_sales,"pnl")
+        fee_only_match = bool(non_sales) and non_sale_fee is not None and non_sale_pnl == -non_sale_fee and all_delta == 0 and all(p.get("buy_qty") is not None and p["buy_qty"]>0 for p in non_sales)
         per_day.append(dict(date=day, buys=sum(t["side"]=="02" for t in ts), sells=sum(t["side"]=="01" for t in ts),
                             broker_realized_pnl=pnl, broker_rate=reported.get("rate"),
                             item_realized_pnl=details if data["ok"]["profits"] else None,
-                            difference=delta, matches=delta==0 if delta is not None else None))
+                            difference=delta, matches=delta==0 if delta is not None else None,
+                            all_item_realized_pnl=all_total, all_item_difference=all_delta, all_items_match=all_delta==0 if all_delta is not None else None,
+                            non_sale_rows=len(non_sales), non_sale_pnl=non_sale_pnl, non_sale_fee=non_sale_fee, non_sale_fee_only_match=fee_only_match,
+                            daily_fee=reported.get("fee"), daily_tax=reported.get("tax"), daily_interest=reported.get("interest"), item_fee=total_field(full,"fee"), item_tax=total_field(full,"tax")))
     monthly = []
     for month in sorted({d.strftime("%Y-%m") for d in dates}):
         rows = [r for r in per_day if r["date"].strftime("%Y-%m") == month and r["broker_realized_pnl"] is not None]
         total = sum((r["broker_realized_pnl"] for r in rows), Decimal(0)) if rows and data["ok"]["daily"] else None
         monthly.append(dict(month=month, broker_realized_pnl=total, daily_profit_rows=len(rows)))
-    return dict(schema="trade-note-diagnostic-1", version=VERSION, currency="KRW",
+    return dict(schema="trade-note-diagnostic-2", version=VERSION, currency="KRW",
                 privacy="Stock names and codes are replaced with report-local aliases; financial amounts and dates remain sensitive.",
                 source="KIS domestic read-only API", start=data["start"], end=data["end"], fetched_at=data["stamp"],
                 complete=data["ok"], counts=dict(trades=len(trades), buys=sum(t["side"]=="02" for t in trades),
                 sells=sum(t["side"]=="01" for t in trades), holdings=len(holdings), realized_profit_rows=len(profits), daily_rows=len(data["daily"])),
-                monthly=monthly, daily=per_day, trades=trades, holdings=holdings, realized_profit=profits)
+                monthly=monthly, daily=per_day, trades=trades, holdings=holdings, realized_profit=profits,all_profit_rows=all_items)
 
 def report_json(data):
     def serialize(value):
@@ -282,12 +297,20 @@ def render(data):
     body+='<section><h2>날짜별 매매내역</h2>'
     dates=sorted({t["day"] for t in data["trades"]}|set(data["daily"])|{t["day"] for t in data["profits"]},reverse=True)
     if not dates: body+='<p class="sub">조회된 기록이 없습니다.</p>'
+    reconciled={row["date"]:row for row in diagnostic_report(data)["daily"]}
     for d in dates:
         day=data["daily"].get(d,{}) if ok["daily"] else {}
         p=day.get("pnl")
         body+='<div class="line" id="d'+d.isoformat()+'"><div class="row"><strong>'+e(d)+'</strong><strong class="'+tone(p)+'">'+money(p,True)+' · '+rate(day.get("rate"))+'</strong></div>'
         for t in sorted((t for t in data["trades"] if t["day"]==d),key=lambda t:t["t"]):
             body+='<div class="row"><span>'+e(t["name"])+' · '+("매수" if t["side"]=="02" else "매도")+'</span><small>'+qty(t["q"])+'주 × '+money(t["p"])+'</small></div>'
+        audit=reconciled.get(d,{})
+        if audit.get("non_sale_fee_only_match"):
+            body+='<p class="sub">당일 매수 수수료 '+money(audit["non_sale_fee"])+' · 일별 손익에 반영됨</p>'
+        elif audit.get("all_items_match") and audit.get("non_sale_pnl") not in (None,Decimal(0)):
+            body+='<p class="sub">매도 외 종목 손익 '+money(audit["non_sale_pnl"],True)+' · 일별 손익에 반영됨</p>'
+        elif audit.get("all_item_difference") not in (None,Decimal(0)):
+            body+='<p class="warn">증권사 일별 손익과 종목별 합계 차이 '+money(audit["all_item_difference"],True)+' (확인 필요)</p>'
         for t in (t for t in data["profits"] if t["day"]==d):
             body+='<p><strong>'+e(t["name"])+' 실현손익</strong> <span class="'+tone(t["pnl"])+'">'+money(t["pnl"],True)+' · '+rate(t["rate"])+'</span><br><small>매입단가 '+money(t["avg"])+' → 매도가 '+money(t["sell"])+' · '+qty(t["q"])+'주</small></p>'
         body+='</div>'
@@ -394,7 +417,7 @@ def startup_check():
         exported=json.loads(report_json(data))
         assert exported["counts"]["trades"]==len(data["trades"])
         assert "ticker" not in exported["trades"][0] if exported["trades"] else True
-        print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000,"report_ok":exported["schema"]=="trade-note-diagnostic-1","report_daily_matches":sum(row["matches"] is True for row in exported["daily"]),"report_daily_differences":sum(row["matches"] is False for row in exported["daily"])}),flush=True)
+        print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000,"report_ok":exported["schema"]=="trade-note-diagnostic-2","report_daily_matches":sum(row["matches"] is True for row in exported["daily"]),"report_daily_differences":sum(row["matches"] is False for row in exported["daily"]),"all_item_rows":len(exported["all_profit_rows"]),"all_item_matches":sum(row["all_items_match"] is True for row in exported["daily"]),"all_item_differences":sum(row["all_items_match"] is False for row in exported["daily"]),"buy_fee_only_days":sum(row["non_sale_fee_only_match"] for row in exported["daily"])}),flush=True)
     except Exception:
         print("TRADE_NOTE_APP_CHECK FAILED",flush=True)
 
