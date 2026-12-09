@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -25,7 +25,7 @@ CACHE_TIME = 0.0
 TOKEN = None
 TOKEN_UNTIL = 0.0
 LAST_LOGIN = 0.0
-CSS = """:root{color-scheme:light;--bg:#f4f6fa;--ink:#17263a;--sub:#63748b;--line:#e4e9f0;--blue:#254b83;--gain:#087d59;--loss:#c13748}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;-webkit-text-size-adjust:100%}main{max-width:620px;margin:auto;padding:16px 14px calc(28px + env(safe-area-inset-bottom))}h1{font-size:21px;letter-spacing:1.6px;margin:0;font-weight:850}h2{font-size:17px;margin:0;font-weight:750}h3{font-size:15px;margin:0}p{line-height:1.55}.sub,small{font-size:12px;color:var(--sub)}section{border:1px solid var(--line);background:#fff;border-radius:20px;margin:12px 0;padding:15px;box-shadow:0 4px 18px #21395706}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.top{margin-bottom:14px}.brand{display:flex;align-items:center;gap:10px}.mark{width:37px;height:37px;border-radius:12px;background:#1b3656;color:white;display:grid;place-items:center;font-size:23px;font-weight:800}.hero{background:#19334f;color:white;border:0;padding:19px 18px}.hero small,.hero .sub{color:#c3d2e4}.hero .amount{font-size:35px;font-weight:800;letter-spacing:-1.6px;margin:7px 0 15px}.hero .gain{color:#81e7ba}.hero .loss{color:#ffabb2}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;border-top:1px solid #ffffff24;padding-top:13px}.metric b{display:block;font-size:19px;margin-top:3px;font-variant-numeric:tabular-nums}.tabs{display:flex;border:1px solid var(--line);padding:4px;background:white;border-radius:13px;gap:4px;margin:12px 0}.tabs a{flex:1;text-align:center;padding:11px 3px;text-decoration:none;color:var(--sub);font-weight:650;font-size:13px;border-radius:9px}.tabs .active{background:#e8eef8;color:#234c85}.monthnav{display:grid;grid-template-columns:38px 1fr 38px;align-items:center;text-align:center;gap:8px;margin-bottom:12px}.arrow{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--line);border-radius:11px;text-decoration:none;color:var(--blue);font-size:23px}.arrow.off{opacity:.3}.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.day{min-height:60px;background:#f6f8fb;border:1px solid transparent;border-radius:9px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:6px 1px;text-decoration:none;color:inherit;gap:3px;min-width:0;font-variant-numeric:tabular-nums}.day small{font-size:10px;line-height:1.18;text-align:center;letter-spacing:-.4px;overflow-wrap:anywhere;max-width:100%}.day .pnl{font-weight:750}.day .count{font-size:9px;color:#6b7b90}.day.chosen{border-color:#315f9c;box-shadow:inset 0 0 0 1px #315f9c}.day.today>span:first-child{font-weight:850;text-decoration:underline;text-underline-offset:3px}.day.up{background:#ecf8f2}.day.down{background:#fff1f2}.dow{text-align:center;font-size:11px;font-weight:600;padding:6px 0;color:var(--sub)}.sun,.loss{color:var(--loss)}.sat{color:#2866bd}.gain{color:var(--gain)}.muted{opacity:.33}.amount{font-size:26px;font-weight:780;font-variant-numeric:tabular-nums}.line{padding:11px 0;border-bottom:1px solid var(--line)}.line:last-child{border:0}.tag{display:inline-block;font-size:11px;font-weight:700;padding:3px 7px;border-radius:7px;background:#edf1f7;color:#526780}.buy{background:#fcebed;color:#b33142}.sell{background:#eaf1ff;color:#2d5a9b}.warn{color:#97531c;font-size:13px}.stockname{font-weight:700;overflow-wrap:anywhere;max-width:100%}.detailhead{padding-bottom:10px;border-bottom:1px solid var(--line)}.detailpnl{font-size:24px;font-weight:780}.meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:5px}.meta small{font-size:11px}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions a{flex:1;text-align:center;min-width:100px}.statusdot{display:inline-block;width:7px;height:7px;background:var(--gain);border-radius:50%;margin-right:5px}.statusdot.partial{background:#c88735}a{color:var(--blue)}button,.btn,input{font:inherit;padding:12px;border:1px solid #d5deea;border-radius:12px;background:white;color:var(--ink)}button,.btn{background:#19334f;color:white;text-decoration:none;cursor:pointer;font-weight:650}.btn.light{background:#fff;color:var(--blue)}.btn.compact{font-size:12px;padding:8px 11px}input{width:100%;margin:8px 0 12px;font-size:16px}footer{color:var(--sub);font-size:11px;line-height:1.7;padding:8px 3px}details summary{font-weight:650;cursor:pointer}.summaryline{margin:8px 0 0}a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid #487bbd;outline-offset:2px}@media(max-width:375px){main{padding:12px 8px}section{padding:12px}.day{min-height:55px}.day small{font-size:9px}.hero .amount{font-size:30px}}"""
+CSS = """:root{color-scheme:light;--bg:#f4f6fa;--ink:#17263a;--sub:#63748b;--line:#e4e9f0;--blue:#254b83;--gain:#087d59;--loss:#c13748}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;-webkit-text-size-adjust:100%}main{max-width:620px;margin:auto;padding:16px 14px calc(28px + env(safe-area-inset-bottom))}h1{font-size:21px;letter-spacing:1.6px;margin:0;font-weight:850}h2{font-size:17px;margin:0;font-weight:750}h3{font-size:15px;margin:0}p{line-height:1.55}.sub,small{font-size:12px;color:var(--sub)}section{border:1px solid var(--line);background:#fff;border-radius:20px;margin:12px 0;padding:15px;box-shadow:0 4px 18px #21395706}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.top{margin-bottom:14px}.brand{display:flex;align-items:center;gap:10px}.mark{width:37px;height:37px;border-radius:12px;background:#1b3656;color:white;display:grid;place-items:center;font-size:23px;font-weight:800}.hero{background:#19334f;color:white;border:0;padding:19px 18px}.hero small,.hero .sub{color:#c3d2e4}.hero .amount{font-size:35px;font-weight:800;letter-spacing:-1.6px;margin:7px 0 15px}.hero .gain{color:#81e7ba}.hero .loss{color:#ffabb2}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;border-top:1px solid #ffffff24;padding-top:13px}.metric b{display:block;font-size:19px;margin-top:3px;font-variant-numeric:tabular-nums}.tabs{display:flex;border:1px solid var(--line);padding:4px;background:white;border-radius:13px;gap:4px;margin:12px 0}.tabs a{flex:1;text-align:center;padding:11px 3px;text-decoration:none;color:var(--sub);font-weight:650;font-size:13px;border-radius:9px}.tabs .active{background:#e8eef8;color:#234c85}.monthnav{display:grid;grid-template-columns:38px 1fr 38px;align-items:center;text-align:center;gap:8px;margin-bottom:12px}.arrow{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--line);border-radius:11px;text-decoration:none;color:var(--blue);font-size:23px}.arrow.off{opacity:.3}.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.day{min-height:60px;background:#f6f8fb;border:1px solid transparent;border-radius:9px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:6px 1px;text-decoration:none;color:inherit;gap:3px;min-width:0;font-variant-numeric:tabular-nums}.day small{font-size:10px;line-height:1.18;text-align:center;letter-spacing:-.4px;overflow-wrap:anywhere;max-width:100%}.day .pnl{font-weight:750}.day .count{font-size:9px;color:#6b7b90}.day.chosen{border-color:#315f9c;box-shadow:inset 0 0 0 1px #315f9c}.day.today>span:first-child{font-weight:850;text-decoration:underline;text-underline-offset:3px}.day.up{background:#ecf8f2}.day.down{background:#fff1f2}.dow{text-align:center;font-size:11px;font-weight:600;padding:6px 0;color:var(--sub)}.sun,.loss{color:var(--loss)}.sat{color:#2866bd}.gain{color:var(--gain)}.muted{opacity:.33}.amount{font-size:26px;font-weight:780;font-variant-numeric:tabular-nums}.line{padding:11px 0;border-bottom:1px solid var(--line)}.line:last-child{border:0}.tag{display:inline-block;font-size:11px;font-weight:700;padding:3px 7px;border-radius:7px;background:#edf1f7;color:#526780}.buy{background:#fcebed;color:#b33142}.sell{background:#eaf1ff;color:#2d5a9b}.warn{color:#97531c;font-size:13px}.stockname{font-weight:700;overflow-wrap:anywhere;max-width:100%}.detailhead{padding-bottom:10px;border-bottom:1px solid var(--line)}.detailpnl{font-size:24px;font-weight:780}.meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:5px}.meta small{font-size:11px}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions a{flex:1;text-align:center;min-width:100px}.statusdot{display:inline-block;width:7px;height:7px;background:var(--gain);border-radius:50%;margin-right:5px}.statusdot.partial{background:#c88735}a{color:var(--blue)}button,.btn,input{font:inherit;padding:12px;border:1px solid #d5deea;border-radius:12px;background:white;color:var(--ink)}button,.btn{background:#19334f;color:white;text-decoration:none;cursor:pointer;font-weight:650}.btn.light{background:#fff;color:var(--blue)}.btn.compact{font-size:12px;padding:8px 11px}input{width:100%;margin:8px 0 12px;font-size:16px}form.refreshform{margin:0}form.refreshform button{min-height:44px;min-width:100px}footer{color:var(--sub);font-size:11px;line-height:1.7;padding:8px 3px}details summary{font-weight:650;cursor:pointer}.summaryline{margin:8px 0 0}a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid #487bbd;outline-offset:2px}@media(max-width:375px){main{padding:12px 8px}section{padding:12px}.day{min-height:55px}.day small{font-size:9px}.hero .amount{font-size:30px}}"""
 def e(value):
     return escape(str(value), quote=True)
 
@@ -210,6 +210,25 @@ def snapshot():
         CACHE_TIME=time.monotonic()
         return CACHE
 
+def refresh_snapshot():
+    """Explicit user refresh bypasses normal 120s cache, with a 10s safety cooldown."""
+    global CACHE,CACHE_TIME
+    with LOCK:
+        now=time.monotonic()
+        if CACHE is not None and now-CACHE_TIME<10:
+            return CACHE,"cooldown"
+        try:
+            fresh=load_snapshot()
+        except Exception:
+            if CACHE is not None:
+                return CACHE,"stale"
+            raise
+        if CACHE is not None and all(CACHE["ok"].values()) and not all(fresh["ok"].values()):
+            return CACHE,"stale"
+        CACHE=fresh
+        CACHE_TIME=time.monotonic()
+        return CACHE,"fresh" if all(fresh["ok"].values()) else "partial"
+
 def diagnostic_report(data):
     """Reviewable snapshot; no account identifiers, credentials, or stock names/codes."""
     aliases = {}
@@ -266,7 +285,7 @@ def report_json(data):
         raise TypeError("unsupported type")
     return json.dumps(diagnostic_report(data),default=serialize,ensure_ascii=False,indent=2,allow_nan=False)
 
-def render(data, month=None, selected=None, view="calendar"):
+def render(data, month=None, selected=None, view="calendar", refresh_status=None):
     start,end=data["start"],data["end"]
     ok=data["ok"]
     if view not in ("calendar","holdings","settings"): view="calendar"
@@ -296,7 +315,10 @@ def render(data, month=None, selected=None, view="calendar"):
         value="/app?view="+v+"&month="+mon
         if day is not None: value+="&day="+day.isoformat()
         return e(value)
-    body='<div class="row"><small><span class="statusdot '+('' if all(ok.values()) else 'partial')+'"></span>'+('조회 정상' if all(ok.values()) else '일부 조회 미완료')+' · '+e(data["stamp"].strftime("%m/%d %H:%M"))+'</small><a class="btn light compact" href="'+url(view,month,chosen if view=="calendar" else None)+'">↻ 새로고침</a></div>'
+    body='<div class="row"><small><span class="statusdot '+('' if all(ok.values()) else 'partial')+'"></span>'+('조회 정상' if all(ok.values()) else '일부 조회 미완료')+' · '+e(data["stamp"].strftime("%m/%d %H:%M:%S"))+'</small><form method="post" action="/refresh" class="refreshform"><input type="hidden" name="view" value="'+e(view)+'"><input type="hidden" name="month" value="'+e(month)+'"><input type="hidden" name="day" value="'+e(chosen.isoformat())+'"><button class="btn light compact" type="submit">↻ 새로고침</button></form></div>'
+    messages={"fresh":"증권사 최신 데이터 조회 완료","cooldown":"방금 조회한 데이터입니다. 10초 후 다시 조회할 수 있습니다.","stale":"새 조회에 실패했습니다. 마지막 정상 조회 데이터를 표시합니다.","partial":"재조회 완료. 일부 항목을 확인하지 못했습니다."}
+    if refresh_status in messages:
+        body+='<p role="status" class="'+("warn" if refresh_status in ("stale","partial") else "sub")+'">'+e(messages[refresh_status])+'</p>'
     body+='<nav class="tabs" aria-label="메뉴">'+''.join('<a class="'+('active' if view==key else '')+'" href="'+url(key)+'"'+(' aria-current="page"' if view==key else '')+'>'+label+'</a>' for key,label in (("calendar","손익 달력"),("holdings","보유 종목"),("settings","관리")))+'</nav>'
     if not all(ok.values()):
         labels={"trades":"체결","holdings":"보유잔고","profits":"종목별 손익","daily":"일별 손익"}
@@ -420,7 +442,27 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(503,shell('<section><p>조회 실패. 잠시 후 다시 조회하세요.</p><a href="/app">다시 조회</a></section>'))
     def do_POST(self):
         global LAST_LOGIN
-        if urlsplit(self.path).path.rstrip("/") not in ("/login","/probe"):
+        path=urlsplit(self.path).path.rstrip("/")
+        if path=="/refresh":
+            token=valid_session(self.headers.get("Cookie"))
+            if not token:
+                self.reply(303,location="/");return
+            # SameSite=Strict session cookie and same-origin form submission only.
+            origin=self.headers.get("Origin")
+            if origin and origin!="https://trade-note.onrender.com":
+                self.reply(403,"Forbidden",mime="text/plain");return
+            try: n=int(self.headers.get("Content-Length","0"))
+            except ValueError: n=0
+            if not 0<n<=2048:
+                self.reply(400,"Invalid request",mime="text/plain");return
+            query=parse_qs(self.rfile.read(n).decode("utf-8",errors="replace"))
+            try:
+                data,status=refresh_snapshot()
+                self.reply(200,render(data,query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],status))
+            except Exception:
+                self.reply(503,shell('<section><p>새로고침 실패. 다시 시도하세요.</p><a href="/app">돌아가기</a></section>'))
+            return
+        if path not in ("/login","/probe"):
             self.reply(404,"Not found");return
         try: n=int(self.headers.get("Content-Length","0"))
         except ValueError: n=0
@@ -446,8 +488,12 @@ def startup_check():
         fd=os.open(marker,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
     except (OSError,ValueError,TypeError): return
     try:
-        data=snapshot()
-        html=render(data)
+        data,refresh_result=refresh_snapshot()
+        assert refresh_result in ("fresh","cooldown","partial","stale")
+        _,repeat_result=refresh_snapshot()
+        assert repeat_result=="cooldown" or refresh_result=="stale"
+        html=render(data,refresh_status=refresh_result)
+        assert 'method="post" action="/refresh"' in html and "새로고침" in html
         assert "손익 달력" in html and "선택 날짜" in html
         assert "보유 종목" in render(data,view="holdings")
         assert "JSON 검증 파일 저장" in render(data,view="settings")
@@ -455,7 +501,7 @@ def startup_check():
         exported=json.loads(report_json(data))
         assert exported["counts"]["trades"]==len(data["trades"])
         assert "ticker" not in exported["trades"][0] if exported["trades"] else True
-        print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000,"report_ok":exported["schema"]=="trade-note-diagnostic-2","report_daily_matches":sum(row["matches"] is True for row in exported["daily"]),"report_daily_differences":sum(row["matches"] is False for row in exported["daily"]),"all_item_rows":len(exported["all_profit_rows"]),"all_item_matches":sum(row["all_items_match"] is True for row in exported["daily"]),"all_item_differences":sum(row["all_items_match"] is False for row in exported["daily"]),"buy_fee_only_days":sum(row["non_sale_fee_only_match"] for row in exported["daily"])}),flush=True)
+        print("TRADE_NOTE_APP_CHECK "+json.dumps({"version":VERSION,"ok":data["ok"],"trades":len(data["trades"]),"holdings":len(data["holdings"]),"profits":len(data["profits"]),"daily":len(data["daily"]),"render_ok":len(html)>1000,"refresh_form_ok":True,"refresh_result":refresh_result,"refresh_repeat_result":repeat_result,"report_ok":exported["schema"]=="trade-note-diagnostic-2","report_daily_matches":sum(row["matches"] is True for row in exported["daily"]),"report_daily_differences":sum(row["matches"] is False for row in exported["daily"]),"all_item_rows":len(exported["all_profit_rows"]),"all_item_matches":sum(row["all_items_match"] is True for row in exported["daily"]),"all_item_differences":sum(row["all_items_match"] is False for row in exported["daily"]),"buy_fee_only_days":sum(row["non_sale_fee_only_match"] for row in exported["daily"])}),flush=True)
     except Exception:
         print("TRADE_NOTE_APP_CHECK FAILED",flush=True)
 
