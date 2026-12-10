@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.3"
+VERSION = "0.8.4"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -838,12 +838,62 @@ def combined_metric(accounts,key):
         return sum((a[key] for a in accounts),Decimal(0))
     return None
 
-def render_accounts(source,csrf,force=False,month=None):
+def render_coin_calendar(source,a,month,selected=None,today=None):
+    today=today or dt.datetime.now(KST).date()
+    months=available_months(today)
+    month=month if month in months else months[-1]
+    y,m=map(int,month.split("-"))
+    start=dt.date(y,m,1)
+    end=min(today,dt.date(y,m,calendar.monthrange(y,m)[1]))
+    grouped={}
+    for r in a.get("orders",[]):
+        d=r["created"].astimezone(KST).date()
+        if start<=d<=end: grouped.setdefault(d,[]).append(r)
+    try: chosen=dt.date.fromisoformat(selected) if selected else None
+    except (ValueError,TypeError): chosen=None
+    if chosen is None or not start<=chosen<=end:
+        chosen=max(grouped,default=end)
+    partial=not a.get("orders_ok")
+    buys=sum(r["side"]=="bid" for rs in grouped.values() for r in rs)
+    sells=sum(r["side"]=="ask" for rs in grouped.values() for r in rs)
+    def url(mon=month,day=None):
+        return e("/app?"+urlencode(dict(view="accounts",source=source,month=mon,**({"day":day.isoformat()} if day else {}))))
+    ix=months.index(month)
+    body='<section class="hero"><small>'+e(month)+' · 매도 확정 손익</small><div class="amount">—</div><small>매도 원가 및 체결 이력 미검증</small><div class="metrics"><div class="metric"><small>매수</small><b>'+str(buys)+("+" if partial else "")+'건</b></div><div class="metric"><small>매도</small><b>'+str(sells)+("+" if partial else "")+'건</b></div><div class="metric"><small>거래일</small><b>'+str(len(grouped))+("+" if partial else "")+'일</b></div></div></section>'
+    body+='<section><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><label>최근 12개월</label><select name="month">'+''.join('<option value="'+mon+'"'+(' selected' if mon==month else '')+'>'+mon[:4]+'년 '+str(int(mon[5:]))+'월</option>' for mon in reversed(months))+'</select><button class="btn light compact">이동</button></form><div class="monthnav">'
+    body+=('<a class="arrow" aria-label="이전 달" href="'+url(months[ix-1])+'">‹</a>' if ix>0 else '<span class="arrow off">‹</span>')
+    body+='<h2>'+str(y)+'년 '+str(m)+'월</h2>'
+    body+=('<a class="arrow" aria-label="다음 달" href="'+url(months[ix+1])+'">›</a>' if ix<len(months)-1 else '<span class="arrow off">›</span>')
+    body+='</div><div class="cal">'+''.join('<div class="dow '+("sun" if i==0 else "sat" if i==6 else "")+'">'+v+'</div>' for i,v in enumerate("일월화수목금토"))
+    for week in calendar.Calendar(firstweekday=6).monthdatescalendar(y,m):
+        for d in week:
+            if d.month!=m:
+                body+='<div></div>';continue
+            active=start<=d<=end
+            rs=grouped.get(d,[])
+            n_buy=sum(r["side"]=="bid" for r in rs)
+            n_sell=len(rs)-n_buy
+            color="sun" if d.weekday()==6 else "sat" if d.weekday()==5 else ""
+            cls="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==today else "")
+            body+=('<a class="'+cls+'" href="'+url(day=d)+'#coin-detail"'+(' aria-current="date"' if d==chosen else '')+'>' if active else '<div class="'+cls+'">')+'<span class="'+color+'">'+str(d.day)+'</span>'
+            if n_buy: body+='<small>매수 '+str(n_buy)+'</small>'
+            if n_sell: body+='<small>매도 '+str(n_sell)+'</small>'
+            body+='</a>' if active else '</div>'
+    body+='</div><p class="sub">날짜별 조회된 매수·매도 건수입니다. 주문 생성일 기준이며 손익 색상은 원가 검증 후 적용합니다.</p>'
+    if partial: body+='<p class="warn">일부 또는 전체 주문 조회 미완료 · 빈 날짜는 거래가 없음을 보장하지 않습니다.</p>'
+    body+='</section><section id="coin-detail"><h2>'+chosen.strftime("%m월 %d일")+' 매매 내역</h2>'
+    rs=grouped.get(chosen,[])
+    if not rs: body+='<p class="sub">조회된 주문 없음'+(' · 조회 미완료' if partial else '')+'</p>'
+    for r in sorted(rs,key=lambda r:r["created"],reverse=True):
+        body+='<div class="line"><div class="row"><strong>'+e(r["market"])+'</strong><span class="tag '+("buy" if r["side"]=="bid" else "sell")+'">'+("매수" if r["side"]=="bid" else "매도")+'</span></div><div class="row"><small>'+e(r["created"].strftime("%H:%M"))+' · 주문 생성 시각</small><span>체결수량 '+qty(r["q"])+'</span></div></div>'
+    return body+'</section>'
+
+def render_accounts(source,csrf,force=False,month=None,selected=None):
     month=resolve_month(month)
     if source not in ("all","upbit","bithumb"): source="all"
     body=account_nav(source)
     archive_parts=[]
-    body+='<div class="row"><small>조회 전용 · 주문 및 출금 기능 없음</small><form method="post" action="/refresh" class="refreshform"><input type="hidden" name="csrf" value="'+e(csrf)+'"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><input type="hidden" name="month" value="'+e(month)+'"><button class="btn light compact" type="submit">↻ 새로고침</button></form></div>'
+    body+='<div class="row"><small>조회 전용 · 주문 및 출금 기능 없음</small><form method="post" action="/refresh" class="refreshform"><input type="hidden" name="csrf" value="'+e(csrf)+'"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><input type="hidden" name="month" value="'+e(month)+'"><input type="hidden" name="day" value="'+e(selected or "")+'"><button class="btn light compact" type="submit">↻ 새로고침</button></form></div>'
     if source=="all":
         try:
             data=refresh_snapshot()[0] if force else snapshot()
@@ -865,6 +915,7 @@ def render_accounts(source,csrf,force=False,month=None):
         label,_,prefix=EXCHANGES[source]
         a=exchange_snapshot(source,force,month)
         archive_parts.append(archive_html(source,a))
+        if a["status"]=="connected": body+=render_coin_calendar(source,a,month,selected)
         body+='<section><h2>'+label+' 계좌</h2>'
         if a["status"]=="unconfigured":
             body+='<p class="warn">API 미연동 · 아직 계좌 정보를 조회할 수 없습니다.</p><p class="sub">거래소에서 조회 전용 API 키를 발급하고 Render 환경변수에 '+prefix+'_ACCESS_KEY 및 '+prefix+'_SECRET_KEY를 설정하세요. 주문·출금 권한은 부여하지 마세요. 허용 IP 등록이 필요할 수 있습니다.</p>'
@@ -882,16 +933,14 @@ def render_accounts(source,csrf,force=False,month=None):
             if not a["holdings"]: body+='<p class="sub">'+("보유 코인 없음" if a["complete"] else "확인된 보유 코인 없음 · 일부 조회 미완료")+'</p>'
             for h in a["holdings"]:
                 body+='<div class="line"><div class="row"><strong>'+e(h["currency"])+'</strong><strong>'+money(h["value"])+'</strong></div><div class="row"><small>수량 '+qty(h["q"])+' · 평균 '+money(h["avg"])+' · 현재 '+money(h["current"])+'</small><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+' / '+rate(h["rate"])+'</strong></div><small>매수금액 '+money(h["cost"])+' · '+e({"KRW":"원화 시세","BTC":"BTC 원화 환산 추정","USDT":"USDT 원화 환산 추정"}.get(h["price_source"],"시세 미확인"))+'</small></div>'
-            body+='</section><section><h2>월별 매매 내역</h2><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><label>조회 월</label><select name="month">'+''.join('<option value="'+m+'"'+(' selected' if m==month else '')+'>'+m+'</option>' for m in reversed(available_months()))+'</select><button class="btn light compact">조회</button></form><p class="sub">최근 12개월 선택 · '+str(len(a["orders"]))+'건 조회 · 주문 생성일 기준 · 거래소 API 보존 범위 및 전체 체결 장부는 미검증</p>'
-            if not a["orders_ok"]: body+='<p class="warn">선택 월 일부 또는 전체 조회 미완료 · 조회 성공분만 표시합니다.</p>'
-            elif not a["orders"]: body+='<p class="sub">조회된 체결 주문 없음</p>'
-            for r in a["orders"]:
-                body+='<div class="line"><div class="row"><strong>'+e(r["market"])+'</strong><span class="tag">'+("매수" if r["side"]=="bid" else "매도")+'</span></div><div class="row"><small>'+e(r["created"].strftime("%m/%d %H:%M"))+'</small><span>체결수량 '+qty(r["q"])+'</span></div></div>'
             body+='</section>'
     body+='<footer><a href="/app">주식 손익 달력 및 성과 분석</a> · <a href="/logout">로그아웃</a><p>거래소 API 규격과 실제 계좌 조회는 연결 후 검증해야 합니다. 매도 확정 손익은 원가 및 체결 이력 검증 후 제공할 예정입니다. 누적 보관에는 조회된 주문만 저장합니다.</p></footer>'
     return shell(body+"".join(archive_parts))
 
 def test_exchange():
+    sample=dict(orders=[dict(created=dt.datetime(2026,12,5,12,tzinfo=KST),side="bid",market="KRW-BTC",q=Decimal(1))],orders_ok=False)
+    page=render_coin_calendar("upbit",sample,"2026-12","2026-12-05",dt.date(2026,12,11))
+    assert "KRW-BTC" in page and "매수 1" in page and "조회 미완료" in page and "coin-detail" in page
     lo,hi=order_month_bounds("2026-02",dt.datetime(2026,12,11,tzinfo=KST))
     assert lo.day==1 and lo.month==2 and hi.month==3 and (hi-lo).days==28
     token=exchange_jwt("test","secret",{"market":"KRW-BTC"},True)
@@ -1064,7 +1113,7 @@ class Handler(BaseHTTPRequestHandler):
             if view=="archive":
                 self.reply(200,archive_page());return
             if view=="accounts":
-                self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token),month=query.get("month",[None])[0]));return
+                self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token),month=query.get("month",[None])[0],selected=query.get("day",[None])[0]));return
             requested=None if view=="holdings" else query.get("month",[None])[0]
             self.reply(200,render(snapshot(requested),query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],csrf=refresh_csrf(token)))
         except Exception:
@@ -1099,7 +1148,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(403,shell('<section><h2>화면을 다시 열어 주세요</h2><p>이전 화면의 보안 인증이 만료되었습니다.</p><a class="btn" href="/app">TRADE NOTE 다시 열기</a></section>'));return
             try:
                 if query.get("view",["calendar"])[0]=="accounts":
-                    self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token),True,query.get("month",[None])[0]));return
+                    self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token),True,query.get("month",[None])[0],query.get("day",[None])[0]));return
                 data,status=refresh_snapshot(None if query.get("view",["calendar"])[0]=="holdings" else query.get("month",[None])[0])
                 self.reply(200,render(data,query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],status,csrf=refresh_csrf(token)))
             except Exception:
