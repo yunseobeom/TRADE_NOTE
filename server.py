@@ -1,5 +1,10 @@
 """TRADE NOTE private read-only Korean stock calendar. No order endpoints or persistent account data."""
 import calendar
+import base64
+import hashlib
+import uuid
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.parse import urlencode, unquote
 import datetime as dt
 import hmac
 import json
@@ -15,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -551,7 +556,206 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
     else:
         body+='<section><h2>데이터 관리</h2><p class="sub">조회 기간: '+e(start)+' ~ '+e(end)+'<br>선택 월 조회 · 과거 월 최대 6시간 캐시 · 읽기 전용</p><div class="actions"><a class="btn" href="/report.json?month='+e(month)+'">JSON 검증 파일 저장</a><a class="btn light" href="/logout">로그아웃</a></div><p class="sub">JSON에 계좌번호와 종목명은 포함하지 않습니다. 실제 거래 금액은 포함됩니다.</p></section>'
     body+='<footer>선택 월 조회 범위: '+e(start)+' ~ '+e(end)+'. 월간 손익은 해당 범위 내 증권사 일별 손익 또는 명시된 종목별 조회 손익 합산이며 평가손익과 구분합니다. 건수는 주문별 누적 체결행 기준입니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 최근 12개월을 월별로 조회합니다. 과거 월은 선택 시 조회하고 새로고침으로 갱신할 수 있습니다. 영구 저장 및 백그라운드 예약 조회는 아직 제공하지 않습니다.</footer>'
+    return shell(account_nav("stock")+body)
+
+EXCHANGES={"upbit":("업비트","https://api.upbit.com","UPBIT"),"bithumb":("빗썸","https://api.bithumb.com","BITHUMB")}
+EXCHANGE_CACHE={}
+EXCHANGE_LOCK=threading.Lock()
+
+class NoExchangeRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):
+        return None
+
+def exchange_jwt(access,secret,params=None,bithumb=False):
+    payload=dict(access_key=access,nonce=str(uuid.uuid4()))
+    if bithumb: payload["timestamp"]=int(time.time()*1000)
+    if params:
+        payload["query_hash"]=hashlib.sha512(unquote(urlencode(params,doseq=True)).encode()).hexdigest()
+        payload["query_hash_alg"]="SHA512"
+    def b64(raw): return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    def part(obj): return b64(json.dumps(obj,separators=(",",":")).encode())
+    msg=part({"alg":"HS256","typ":"JWT"})+"."+part(payload)
+    return msg+"."+b64(hmac.new(secret.encode(),msg.encode(),hashlib.sha256).digest())
+
+def exchange_get(source,path,params=None,auth=False):
+    _,base,prefix=EXCHANGES[source]
+    query=urlencode(params or {},doseq=True)
+    headers={"Accept":"application/json","User-Agent":"TRADE-NOTE/0.7"}
+    if auth:
+        access=os.getenv(prefix+"_ACCESS_KEY","")
+        secret=os.getenv(prefix+"_SECRET_KEY","")
+        if not access or not secret: raise ValueError("unconfigured")
+        headers["Authorization"]="Bearer "+exchange_jwt(access,secret,params,source=="bithumb")
+    # Only explicit read-only endpoints on fixed hosts. Never follow redirects with credentials.
+    if path not in ("/v1/accounts","/v1/ticker","/v1/market/all","/v1/orders/closed","/v1/orders"):
+        raise ValueError("unsupported endpoint")
+    req=Request(base+path+("?"+query if query else ""),headers=headers,method="GET")
+    with build_opener(NoExchangeRedirect()).open(req,timeout=8) as response:
+        raw=response.read(2_000_001)
+        if len(raw)>2_000_000: raise ValueError("response too large")
+        return json.loads(raw)
+
+def normalize_coin_balances(rows,prices):
+    if not isinstance(rows,list): raise ValueError("invalid balances")
+    holdings=[]; cash=Decimal(0); complete=True; cash_complete=True
+    seen=set()
+    for row in rows:
+        try:
+            currency=str(row["currency"])
+            if not re.fullmatch(r"[A-Z0-9]{1,20}",currency) or currency in seen: raise ValueError("currency")
+            seen.add(currency)
+            balance=dec(row["balance"]); locked=dec(row["locked"])
+            if balance<0 or locked<0: raise ValueError("balance")
+            q=balance+locked
+            if currency=="KRW":
+                cash=q
+                continue
+            if not q: continue
+            current=prices.get("KRW-"+currency)
+            if current is not None and current<=0: current=None
+            avg=optional_num(row,"avg_buy_price")
+            if row.get("unit_currency")!="KRW" or avg is None or avg<=0: avg=None
+            value=q*current if current is not None else None
+            pnl=q*(current-avg) if current is not None and avg is not None else None
+            holdings.append(dict(currency=currency,q=q,current=current,avg=avg,value=value,pnl=pnl))
+        except (KeyError,ValueError,TypeError,InvalidOperation):
+            complete=False;cash_complete=False
+    value=sum((h["value"] for h in holdings),Decimal(0)) if complete and all(h["value"] is not None for h in holdings) else None
+    pnl=sum((h["pnl"] for h in holdings),Decimal(0)) if complete and all(h["pnl"] is not None for h in holdings) else None
+    return dict(holdings=holdings,cash=cash if cash_complete else None,value=value,pnl=pnl,complete=complete)
+
+def recent_exchange_orders(source):
+    # Exchange-specific recent-order endpoint; not a full fill ledger or P&L source.
+    if source=="upbit":
+        path="/v1/orders/closed"
+        params={"limit":100,"order_by":"desc"}
+    else:
+        path="/v1/orders"
+        params={"state":"done","limit":100,"page":1,"order_by":"desc"}
+    rows=exchange_get(source,path,params,True)
+    if not isinstance(rows,list): raise ValueError("invalid orders")
+    result=[];seen=set()
+    for row in rows:
+        try:
+            ident=str(row["uuid"])
+            if not ident or ident in seen: continue
+            market=str(row["market"]);side=str(row["side"])
+            if not re.fullmatch(r"[A-Z0-9]{1,20}-[A-Z0-9]{1,20}",market) or side not in ("ask","bid"): continue
+            volume=dec(row["executed_volume"])
+            if volume<=0: continue
+            created=dt.datetime.fromisoformat(str(row["created_at"]).replace("Z","+00:00"))
+            if created.tzinfo is None: continue
+            seen.add(ident)
+            result.append(dict(market=market,side=side,q=volume,created=created.astimezone(KST),fee=optional_num(row,"paid_fee")))
+        except (KeyError,ValueError,TypeError,InvalidOperation): continue
+    return sorted(result,key=lambda r:r["created"],reverse=True)
+
+def exchange_snapshot(source,force=False):
+    _,_,prefix=EXCHANGES[source]
+    if not os.getenv(prefix+"_ACCESS_KEY") or not os.getenv(prefix+"_SECRET_KEY"):
+        return dict(status="unconfigured")
+    with EXCHANGE_LOCK:
+        old=EXCHANGE_CACHE.get(source); now=time.monotonic()
+        if old and now-old[1]<(10 if force else 120): return old[0]
+        try:
+            rows=exchange_get(source,"/v1/accounts",auth=True)
+            if not isinstance(rows,list): raise ValueError("invalid accounts")
+        except Exception:
+            return dict(status="failed")
+        prices={}
+        try:
+            markets=exchange_get(source,"/v1/market/all")
+            wanted={"KRW-"+str(r.get("currency")) for r in rows if isinstance(r,dict)}
+            pairs=sorted({r["market"] for r in markets if r.get("market") in wanted})
+            for i in range(0,len(pairs),30):
+                for r in exchange_get(source,"/v1/ticker",{"markets":",".join(pairs[i:i+30])}):
+                    prices[r["market"]]=dec(r["trade_price"])
+        except Exception:
+            pass
+        try:
+            result=normalize_coin_balances(rows,prices)
+        except Exception:
+            return dict(status="failed")
+        try:
+            result["orders"]=recent_exchange_orders(source);result["orders_ok"]=True
+        except Exception:
+            result["orders"]=[];result["orders_ok"]=False
+        result.update(status="connected",stamp=dt.datetime.now(KST))
+        EXCHANGE_CACHE[source]=(result,time.monotonic())
+        return result
+
+def account_nav(source="stock"):
+    links=(("all","전체"),("stock","미니스탁"),("upbit","업비트"),("bithumb","빗썸"))
+    return '<nav class="tabs" aria-label="계좌 선택">'+''.join('<a class="'+("active" if source==key else "")+'" href="'+("/app" if key=="stock" else "/app?view=accounts&amp;source="+key)+'"'+(' aria-current="page"' if key==source else '')+'>'+label+'</a>' for key,label in links)+'</nav>'
+
+def stock_account_summary(data):
+    if data is None or not data["ok"]["holdings"]: return dict(status="failed")
+    hs=data["holdings"]
+    value=sum((h["q"]*h["current"] for h in hs),Decimal(0)) if all(h["current"] is not None for h in hs) else None
+    pnl=sum((h["pnl"] for h in hs),Decimal(0)) if all(h["pnl"] is not None for h in hs) else None
+    return dict(status="connected",value=value,pnl=pnl,cash=None,stamp=data["stamp"])
+
+def combined_metric(accounts,key):
+    if all(a.get("status")=="connected" and a.get(key) is not None for a in accounts):
+        return sum((a[key] for a in accounts),Decimal(0))
+    return None
+
+def render_accounts(source,csrf,force=False):
+    if source not in ("all","upbit","bithumb"): source="all"
+    body=account_nav(source)
+    body+='<div class="row"><small>조회 전용 · 주문 및 출금 기능 없음</small><form method="post" action="/refresh" class="refreshform"><input type="hidden" name="csrf" value="'+e(csrf)+'"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><button class="btn light compact" type="submit">↻ 새로고침</button></form></div>'
+    if source=="all":
+        try:
+            data=refresh_snapshot()[0] if force else snapshot()
+        except Exception: data=None
+        stock=stock_account_summary(data)
+        accounts=[("미니스탁 (한국투자증권)",stock),("업비트",exchange_snapshot("upbit",force)),("빗썸",exchange_snapshot("bithumb",force))]
+        value=combined_metric([a for _,a in accounts],"value")
+        pnl=combined_metric([a for _,a in accounts],"pnl")
+        body+='<section class="hero"><small>세 계좌 보유 주식·코인 평가금액 (현금 제외)</small><div class="amount">'+money(value)+'</div><small>평가손익 합계</small><div class="amount '+tone(pnl)+'">'+money(pnl,True)+'</div><small>'+("모든 계좌에서 확인된 값" if value is not None else "미연동 또는 평가금액 미확인 계좌 있음 · 합산 보류")+'</small></section>'
+        for label,a in accounts:
+            status={"connected":"잔고 조회 성공","unconfigured":"API 미연동","failed":"조회 실패"}.get(a["status"],"조회 미완료")
+            body+='<section><div class="row"><h2>'+e(label)+'</h2><span class="tag">'+e(status)+'</span></div><div class="line row"><span>보유자산 평가금액</span><strong>'+money(a.get("value"))+'</strong></div><div class="row"><span>평가손익</span><strong class="'+tone(a.get("pnl"))+'">'+money(a.get("pnl"),True)+'</strong></div>'
+            if a.get("stamp"): body+='<p class="sub">조회 '+e(a["stamp"].strftime("%m/%d %H:%M:%S"))+'</p>'
+            body+='</section>'
+        body+='<p class="sub">국내주식과 코인 평가금액만 비교합니다. 현금·예수금 및 실현손익 통합은 아직 제공하지 않습니다. 코인의 평균 매입가 및 평가손익은 거래소 제공 매입가 기준이며 수수료 등은 다를 수 있습니다.</p>'
+    else:
+        label,_,prefix=EXCHANGES[source]
+        a=exchange_snapshot(source,force)
+        body+='<section><h2>'+label+' 계좌</h2>'
+        if a["status"]=="unconfigured":
+            body+='<p class="warn">API 미연동 · 아직 계좌 정보를 조회할 수 없습니다.</p><p class="sub">거래소에서 조회 전용 API 키를 발급하고 Render 환경변수에 '+prefix+'_ACCESS_KEY 및 '+prefix+'_SECRET_KEY를 설정하세요. 주문·출금 권한은 부여하지 마세요. 허용 IP 등록이 필요할 수 있습니다.</p>'
+        elif a["status"]=="failed":
+            body+='<p class="warn">잔고 조회 실패. API 설정, 조회 권한 및 허용 IP를 확인하세요. 확인되지 않은 잔고는 0원으로 표시하지 않습니다.</p>'
+        else:
+            body+='<p class="sub">잔고 조회 '+e(a["stamp"].strftime("%m/%d %H:%M:%S"))+'</p><div class="line row"><span>코인 평가금액</span><strong>'+money(a["value"])+'</strong></div><div class="line row"><span>평가손익 (수수료 제외 추정)</span><strong class="'+tone(a["pnl"])+'">'+money(a["pnl"],True)+'</strong></div><div class="row"><span>원화 잔고 (주문 잠금 포함)</span><strong>'+money(a["cash"])+'</strong></div>'
+        body+='</section>'
+        if a["status"]=="connected":
+            body+='<section><h2>보유 코인</h2>'
+            if not a["holdings"]: body+='<p class="sub">'+("보유 코인 없음" if a["complete"] else "확인된 보유 코인 없음 · 일부 조회 미완료")+'</p>'
+            for h in a["holdings"]:
+                body+='<div class="line"><div class="row"><strong>'+e(h["currency"])+'</strong><strong>'+money(h["value"])+'</strong></div><div class="row"><small>수량 '+qty(h["q"])+' · 평균 '+money(h["avg"])+' · 현재 '+money(h["current"])+'</small><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+'</strong></div></div>'
+            body+='</section><section><h2>최근 종료 주문</h2><p class="sub">조회된 최근 주문 최대 100건의 일부 체결 포함 · 주문 생성일 기준이며 전체 체결 장부나 실현손익이 아닙니다.</p>'
+            if not a["orders_ok"]: body+='<p class="warn">최근 주문 조회 미완료. 주문 조회 권한과 API 규격을 확인해야 합니다.</p>'
+            elif not a["orders"]: body+='<p class="sub">조회된 체결 주문 없음</p>'
+            for r in a["orders"]:
+                body+='<div class="line"><div class="row"><strong>'+e(r["market"])+'</strong><span class="tag">'+("매수" if r["side"]=="bid" else "매도")+'</span></div><div class="row"><small>'+e(r["created"].strftime("%m/%d %H:%M"))+'</small><span>체결수량 '+qty(r["q"])+'</span></div></div>'
+            body+='</section>'
+    body+='<footer><a href="/app">주식 손익 달력 및 성과 분석</a> · <a href="/logout">로그아웃</a><p>거래소 API 규격과 실제 계좌 조회는 연결 후 검증해야 합니다. 실현손익·장기 매매기록은 원가 및 체결 이력 검증 후 제공할 예정입니다.</p></footer>'
     return shell(body)
+
+def test_exchange():
+    token=exchange_jwt("test","secret",{"market":"KRW-BTC"},True)
+    msg,sig=token.rsplit(".",1)
+    assert hmac.compare_digest(base64.urlsafe_b64decode(sig+"="*(-len(sig)%4)),hmac.new(b"secret",msg.encode(),hashlib.sha256).digest())
+    rows=[dict(currency="KRW",balance="100",locked="20"),dict(currency="BTC",balance="2",locked="1",avg_buy_price="10",unit_currency="KRW")]
+    a=normalize_coin_balances(rows,{"KRW-BTC":Decimal(12)})
+    assert a["value"]==36 and a["pnl"]==6 and a["cash"]==120
+    assert normalize_coin_balances(rows,{})["value"] is None
+    assert combined_metric([dict(status="connected",value=Decimal(1)),dict(status="unconfigured")],"value") is None
+    assert combined_metric([dict(status="connected",value=Decimal(1)),dict(status="connected",value=Decimal(2))],"value")==3
+    assert all(x in account_nav("all") for x in ("전체","미니스탁","업비트","빗썸"))
+    print("TRADE_NOTE_EXCHANGE_SELFTEST OK "+VERSION,flush=True)
 
 def valid_session(cookie_header):
     try:
@@ -622,6 +826,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             query=parse_qs(urlsplit(self.path).query)
             view=query.get("view",["calendar"])[0]
+            if view=="accounts":
+                self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token)));return
             requested=None if view=="holdings" else query.get("month",[None])[0]
             self.reply(200,render(snapshot(requested),query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],csrf=refresh_csrf(token)))
         except Exception:
@@ -643,6 +849,8 @@ class Handler(BaseHTTPRequestHandler):
             if not valid_refresh_csrf(token,query.get("csrf",[""])[0]):
                 self.reply(403,shell('<section><h2>화면을 다시 열어 주세요</h2><p>이전 화면의 보안 인증이 만료되었습니다.</p><a class="btn" href="/app">TRADE NOTE 다시 열기</a></section>'));return
             try:
+                if query.get("view",["calendar"])[0]=="accounts":
+                    self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token),True));return
                 data,status=refresh_snapshot(None if query.get("view",["calendar"])[0]=="holdings" else query.get("month",[None])[0])
                 self.reply(200,render(data,query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],status,csrf=refresh_csrf(token)))
             except Exception:
@@ -730,6 +938,7 @@ def startup_check():
 
 if __name__=="__main__":
     test_performance()
+    test_exchange()
     server=ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),Handler)
     threading.Thread(target=startup_check,daemon=True).start()
     server.serve_forever()
