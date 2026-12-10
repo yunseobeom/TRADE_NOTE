@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.6"
+VERSION = "0.8.7"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -725,6 +725,36 @@ def order_month_bounds(month, today=None):
     end=min(today,dt.datetime.combine(month_shift(start.date(),1),dt.time(),KST))
     return start,end
 
+def executed_order_amount(row,volume):
+    # Never use the requested limit price or requested order total as fill proceeds.
+    funds=optional_num(row,"executed_funds")
+    if funds is not None and funds>0: return funds,"reported"
+    trades=row.get("trades")
+    if isinstance(trades,list) and trades:
+        try:
+            q=sum((dec(t["volume"]) for t in trades),Decimal(0))
+            amounts=[dec(t["funds"]) for t in trades]
+            if q==volume and all(v>0 for v in amounts): return sum(amounts,Decimal(0)),"fills"
+        except (KeyError,ValueError,TypeError,InvalidOperation): pass
+    avg=optional_num(row,"avg_price")
+    if avg is not None and avg>0: return avg*volume,"average"
+    return None,"unavailable"
+
+def coin_amount_summary(orders,side):
+    selected=[r for r in orders if r["side"]==side]
+    krw=[r for r in selected if r["market"].startswith("KRW-") and r.get("amount") is not None]
+    total=sum((r["amount"] for r in krw),Decimal(0))
+    return dict(total=total if krw or not selected else None,missing=len(selected)-len(krw),estimated=any(r.get("amount_source")=="average" for r in krw))
+
+def coin_amount_label(summary):
+    return money(summary["total"])+(" (확인분)" if summary["missing"] else "")+(" (추정)" if summary["estimated"] else "")
+
+def order_amount_label(r):
+    amount=r.get("amount")
+    if amount is None: return "체결금액 미확인"
+    currency=r["market"].split("-",1)[0]
+    return (money(amount) if currency=="KRW" else qty(amount)+" "+currency)+(" (평균 체결가 환산)" if r.get("amount_source")=="average" else "")
+
 def recent_exchange_orders(source,month=None):
     # Bounded, read-only monthly queries. API retention is not guaranteed.
     month=month or available_months()[-1]
@@ -750,7 +780,8 @@ def recent_exchange_orders(source,month=None):
                 if newest is None or created>newest: newest=created
                 if not start<=created<end: continue
                 seen.add(ident)
-                result.append(dict(id=hashlib.sha256((source+":"+ident).encode()).hexdigest(),market=market,side=side,q=volume,created=created,fee=optional_num(row,"paid_fee")))
+                amount,amount_source=executed_order_amount(row,volume)
+                result.append(dict(id=hashlib.sha256((source+":"+ident).encode()).hexdigest(),market=market,side=side,q=volume,created=created,fee=optional_num(row,"paid_fee"),amount=amount,amount_source=amount_source))
             except (KeyError,ValueError,TypeError,InvalidOperation): partial=True
     calls=0
     def request_rows(path,params):
@@ -885,7 +916,11 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
     def url(mon=month,day=None):
         return e("/app?"+urlencode(dict(view="accounts",source=source,month=mon,**({"day":day.isoformat()} if day else {}))))
     ix=months.index(month)
+    all_orders=[r for rs in grouped.values() for r in rs]
+    buy_amount=coin_amount_summary(all_orders,"bid")
+    sell_amount=coin_amount_summary(all_orders,"ask")
     body='<section class="hero"><small>'+e(month)+' · 매도 확정 손익</small><div class="amount">—</div><small>매도 원가 및 체결 이력 미검증</small><div class="metrics"><div class="metric"><small>매수</small><b>'+str(buys)+("+" if partial else "")+'건</b></div><div class="metric"><small>매도</small><b>'+str(sells)+("+" if partial else "")+'건</b></div><div class="metric"><small>거래일</small><b>'+str(len(grouped))+("+" if partial else "")+'일</b></div></div></section>'
+    body+='<section><h2>월별 거래금액 (원화 거래)</h2><div class="line row"><span>매수 체결금액</span><strong>'+e(coin_amount_label(buy_amount))+'</strong></div><div class="row"><span>매도 체결금액</span><strong>'+e(coin_amount_label(sell_amount))+'</strong></div><p class="sub">매매금액은 손익이 아닙니다. 수수료 제외 · 비원화 거래와 금액 미확인 주문은 합계 제외'+(" · 일부 조회" if partial else "")+'</p></section>'
     body+='<section><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><label>최근 12개월</label><select name="month">'+''.join('<option value="'+mon+'"'+(' selected' if mon==month else '')+'>'+mon[:4]+'년 '+str(int(mon[5:]))+'월</option>' for mon in reversed(months))+'</select><button class="btn light compact">이동</button></form><div class="monthnav">'
     body+=('<a class="arrow" aria-label="이전 달" href="'+url(months[ix-1])+'">‹</a>' if ix>0 else '<span class="arrow off">‹</span>')
     body+='<h2>'+str(y)+'년 '+str(m)+'월</h2>'
@@ -902,10 +937,16 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
             color="sun" if d.weekday()==6 else "sat" if d.weekday()==5 else ""
             cls="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==today else "")
             body+=('<a class="'+cls+'" href="'+url(day=d)+'#coin-detail"'+(' aria-current="date"' if d==chosen else '')+'>' if active else '<div class="'+cls+'">')+'<span class="'+color+'">'+str(d.day)+'</span>'
-            if n_buy: body+='<small>매수 '+str(n_buy)+'</small>'
-            if n_sell: body+='<small>매도 '+str(n_sell)+'</small>'
+            if n_buy:
+                x=coin_amount_summary(rs,"bid")
+                body+='<small>매수 '+str(n_buy)+'</small>'
+                if x["total"] is not None: body+='<small>'+e(coin_amount_label(x))+'</small>'
+            if n_sell:
+                x=coin_amount_summary(rs,"ask")
+                body+='<small>매도 '+str(n_sell)+'</small>'
+                if x["total"] is not None: body+='<small>'+e(coin_amount_label(x))+'</small>'
             body+='</a>' if active else '</div>'
-    body+='</div><p class="sub">날짜별 조회된 매수·매도 건수입니다. 주문 생성일 기준이며 손익 색상은 원가 검증 후 적용합니다.</p>'
+    body+='</div><p class="sub">날짜별 매수·매도 건수와 확인된 원화 체결금액입니다. 주문 생성일 기준 · 손익 색상은 매수 원가 검증 후 적용합니다.</p>'
     diagnostic=a.get("order_diagnostic",{})
     if partial: body+='<p class="warn">일부 또는 전체 주문 조회 미완료 · 빈 날짜는 거래가 없음을 보장하지 않습니다.</p>'
     elif not grouped: body+='<p class="sub">선택 월에 조회된 체결 주문이 없습니다. 이전 달도 선택할 수 있습니다.</p>'
@@ -918,8 +959,10 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
     body+='</section><section id="coin-detail"><h2>'+chosen.strftime("%m월 %d일")+' 매매 내역</h2>'
     rs=grouped.get(chosen,[])
     if not rs: body+='<p class="sub">조회된 주문 없음'+(' · 조회 미완료' if partial else '')+'</p>'
+    else:
+        body+='<div class="line row"><span>매수 체결금액</span><strong>'+e(coin_amount_label(coin_amount_summary(rs,"bid")))+'</strong></div><div class="line row"><span>매도 체결금액</span><strong>'+e(coin_amount_label(coin_amount_summary(rs,"ask")))+'</strong></div>'
     for r in sorted(rs,key=lambda r:r["created"],reverse=True):
-        body+='<div class="line"><div class="row"><strong>'+e(r["market"])+'</strong><span class="tag '+("buy" if r["side"]=="bid" else "sell")+'">'+("매수" if r["side"]=="bid" else "매도")+'</span></div><div class="row"><small>'+e(r["created"].strftime("%H:%M"))+' · 주문 생성 시각</small><span>체결수량 '+qty(r["q"])+'</span></div></div>'
+        body+='<div class="line"><div class="row"><strong>'+e(r["market"])+'</strong><span class="tag '+("buy" if r["side"]=="bid" else "sell")+'">'+("매수" if r["side"]=="bid" else "매도")+'</span></div><div class="row"><small>'+e(r["created"].strftime("%H:%M"))+' · 주문 생성 시각</small><span>체결수량 '+qty(r["q"])+'</span></div><div class="row"><small>체결금액 (수수료 제외)</small><strong>'+e(order_amount_label(r))+'</strong></div></div>'
     return body+'</section>'
 
 def render_accounts(source,csrf,force=False,month=None,selected=None):
@@ -972,9 +1015,13 @@ def render_accounts(source,csrf,force=False,month=None,selected=None):
     return shell(body+"".join(archive_parts))
 
 def test_exchange():
-    sample=dict(orders=[dict(created=dt.datetime(2026,12,5,12,tzinfo=KST),side="bid",market="KRW-BTC",q=Decimal(1))],orders_ok=False)
+    assert executed_order_amount({"price":"1000"},Decimal(2))==(None,"unavailable")
+    assert executed_order_amount({"executed_funds":"1200"},Decimal(2))==(Decimal(1200),"reported")
+    assert executed_order_amount({"avg_price":"600"},Decimal(2))==(Decimal(1200),"average")
+    assert executed_order_amount({"trades":[{"volume":"2","funds":"1200"}]},Decimal(2))==(Decimal(1200),"fills")
+    sample=dict(orders=[dict(created=dt.datetime(2026,12,5,12,tzinfo=KST),side="bid",market="KRW-BTC",q=Decimal(1),amount=Decimal(1200),amount_source="reported")],orders_ok=False)
     page=render_coin_calendar("upbit",sample,"2026-12","2026-12-05",dt.date(2026,12,11))
-    assert "KRW-BTC" in page and "매수 1" in page and "조회 미완료" in page and "coin-detail" in page
+    assert "1,200원" in page and "KRW-BTC" in page and "매수 1" in page and "조회 미완료" in page and "coin-detail" in page
     lo,hi=order_month_bounds("2026-02",dt.datetime(2026,12,11,tzinfo=KST))
     assert lo.day==1 and lo.month==2 and hi.month==3 and (hi-lo).days==28
     token=exchange_jwt("test","secret",{"market":"KRW-BTC"},True)
@@ -1025,7 +1072,7 @@ def archive_payload(source,data):
                     daily=[dict(day=d.isoformat(),pnl=str(v["pnl"])) for d,v in sorted(shown["values"].items())])
     if data["status"]!="connected" or (not data["orders_ok"] and not data["orders"]): return None
     return dict(schema=1,source=source,scope=archive_scope(source),stamp=data["stamp"].isoformat(),partial=not data["orders_ok"],
-                orders=[dict(id=r["id"],day=r["created"].date().isoformat(),name=r["market"],side=r["side"],q=str(r["q"]),fee=str(r["fee"]) if r["fee"] is not None else None) for r in data["orders"]])
+                orders=[dict(id=r["id"],day=r["created"].date().isoformat(),name=r["market"],side=r["side"],q=str(r["q"]),fee=str(r["fee"]) if r["fee"] is not None else None,amount=str(r["amount"]) if r.get("amount") is not None else None,amount_source=r.get("amount_source","unavailable")) for r in data["orders"]])
 
 def archive_html(source,data):
     try:
