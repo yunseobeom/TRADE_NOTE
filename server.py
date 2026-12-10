@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -631,7 +631,55 @@ def exchange_get(source,path,params=None,auth=False):
         if len(raw)>2_000_000: raise ValueError("response too large")
         return json.loads(raw)
 
-def normalize_coin_balances(rows,prices):
+def resolve_coin_prices(rows, quotes):
+    # Prefer the exchange's own KRW market; cross rates are explicitly estimates.
+    prices={}; origins={}
+    for row in rows:
+        if not isinstance(row,dict): continue
+        c=str(row.get("currency",""))
+        if c=="KRW" or not re.fullmatch(r"[A-Z0-9]{1,20}",c): continue
+        direct=quotes.get("KRW-"+c)
+        if direct is not None and direct>0:
+            prices["KRW-"+c]=direct; origins[c]="KRW"
+            continue
+        for base in ("BTC","USDT"):
+            p=quotes.get(base+"-"+c); fx=quotes.get("KRW-"+base)
+            if p is not None and p>0 and fx is not None and fx>0:
+                prices["KRW-"+c]=p*fx; origins[c]=base
+                break
+    return prices,origins
+
+def exchange_coin_prices(source,rows):
+    wanted={str(r.get("currency","")) for r in rows if isinstance(r,dict)}
+    wanted={c for c in wanted if c!="KRW" and re.fullmatch(r"[A-Z0-9]{1,20}",c)}
+    candidates={"KRW-"+c for c in wanted|{"BTC","USDT"}}
+    if source=="upbit":
+        candidates|={base+"-"+c for base in ("BTC","USDT") for c in wanted if base!=c}
+    try:
+        markets=exchange_get(source,"/v1/market/all")
+        if not isinstance(markets,list): raise ValueError("invalid markets")
+        pairs=sorted({r["market"] for r in markets if isinstance(r,dict) and r.get("market") in candidates})
+    except Exception:
+        pairs=[]
+    quotes={}
+    def collect(batch):
+        try:
+            result=exchange_get(source,"/v1/ticker",{"markets":",".join(batch)})
+            if not isinstance(result,list): raise ValueError("invalid ticker")
+            for r in result:
+                if not isinstance(r,dict) or r.get("market") not in batch: continue
+                p=optional_num(r,"trade_price")
+                if p is not None and p>0: quotes[r["market"]]=p
+        except Exception:
+            # One failed batch must not discard successful prices.
+            if len(batch)>1:
+                mid=len(batch)//2
+                collect(batch[:mid]); collect(batch[mid:])
+    for i in range(0,len(pairs),30): collect(pairs[i:i+30])
+    return resolve_coin_prices(rows,quotes)
+
+def normalize_coin_balances(rows,prices,origins=None):
+    origins=origins or {}
     if not isinstance(rows,list): raise ValueError("invalid balances")
     holdings=[]; cash=Decimal(0); complete=True; cash_complete=True
     seen=set()
@@ -653,12 +701,18 @@ def normalize_coin_balances(rows,prices):
             if row.get("unit_currency")!="KRW" or avg is None or avg<=0: avg=None
             value=q*current if current is not None else None
             pnl=q*(current-avg) if current is not None and avg is not None else None
-            holdings.append(dict(currency=currency,q=q,current=current,avg=avg,value=value,pnl=pnl))
+            holdings.append(dict(currency=currency,q=q,current=current,avg=avg,value=value,pnl=pnl,cost=q*avg if avg is not None else None,rate=(current-avg)*100/avg if current is not None and avg is not None else None,price_source=origins.get(currency,"KRW") if current is not None else None))
         except (KeyError,ValueError,TypeError,InvalidOperation):
             complete=False;cash_complete=False
     value=sum((h["value"] for h in holdings),Decimal(0)) if complete and all(h["value"] is not None for h in holdings) else None
     pnl=sum((h["pnl"] for h in holdings),Decimal(0)) if complete and all(h["pnl"] is not None for h in holdings) else None
-    return dict(holdings=holdings,cash=cash if cash_complete else None,value=value,pnl=pnl,complete=complete)
+    cost=sum((h["cost"] for h in holdings),Decimal(0)) if complete and all(h["cost"] is not None for h in holdings) else None
+    valued=[h for h in holdings if h["value"] is not None]
+    comparable=[h for h in valued if h["pnl"] is not None]
+    known_value=sum((h["value"] for h in valued),Decimal(0)) if valued else None
+    known_pnl=sum((h["pnl"] for h in comparable),Decimal(0)) if comparable else None
+    known_cost=sum((h["cost"] for h in comparable),Decimal(0))
+    return dict(holdings=holdings,cash=cash if cash_complete else None,value=value,pnl=pnl,complete=complete,cost=cost,rate=pnl*100/cost if pnl is not None and cost else None,known_value=known_value,known_pnl=known_pnl,known_rate=known_pnl*100/known_cost if known_pnl is not None and known_cost else None,missing=[h["currency"] for h in holdings if h["value"] is None],estimated=[h["currency"] for h in holdings if h["price_source"] in ("BTC","USDT")])
 
 def recent_exchange_orders(source):
     # Exchange-specific recent-order endpoint; not a full fill ledger or P&L source.
@@ -699,18 +753,9 @@ def exchange_snapshot(source,force=False):
             if not isinstance(rows,list): raise ValueError("invalid accounts")
         except Exception:
             return dict(status="failed")
-        prices={}
         try:
-            markets=exchange_get(source,"/v1/market/all")
-            wanted={"KRW-"+str(r.get("currency")) for r in rows if isinstance(r,dict)}
-            pairs=sorted({r["market"] for r in markets if r.get("market") in wanted})
-            for i in range(0,len(pairs),30):
-                for r in exchange_get(source,"/v1/ticker",{"markets":",".join(pairs[i:i+30])}):
-                    prices[r["market"]]=dec(r["trade_price"])
-        except Exception:
-            pass
-        try:
-            result=normalize_coin_balances(rows,prices)
+            prices,origins=exchange_coin_prices(source,rows)
+            result=normalize_coin_balances(rows,prices,origins)
         except Exception:
             return dict(status="failed")
         try:
@@ -769,13 +814,17 @@ def render_accounts(source,csrf,force=False):
         elif a["status"]=="failed":
             body+='<p class="warn">잔고 조회 실패. API 설정, 조회 권한 및 허용 IP를 확인하세요. 확인되지 않은 잔고는 0원으로 표시하지 않습니다.</p>'
         else:
-            body+='<p class="sub">잔고 조회 '+e(a["stamp"].strftime("%m/%d %H:%M:%S"))+'</p><div class="line row"><span>코인 평가금액</span><strong>'+money(a["value"])+'</strong></div><div class="line row"><span>평가손익 (수수료 제외 추정)</span><strong class="'+tone(a["pnl"])+'">'+money(a["pnl"],True)+'</strong></div><div class="row"><span>원화 잔고 (주문 잠금 포함)</span><strong>'+money(a["cash"])+'</strong></div>'
+            body+='<p class="sub">잔고 조회 '+e(a["stamp"].strftime("%m/%d %H:%M:%S"))+'</p><div class="line row"><span>총 매수금액 (보유분)</span><strong>'+money(a["cost"])+'</strong></div><div class="line row"><span>코인 평가금액'+(" (환산 포함)" if a["estimated"] else "")+'</span><strong>'+money(a["value"])+'</strong></div><div class="line row"><span>평가손익 (수수료 제외 추정)</span><strong class="'+tone(a["pnl"])+'">'+money(a["pnl"],True)+'</strong></div><div class="line row"><span>평가수익률</span><strong class="'+tone(a["rate"])+'">'+rate(a["rate"])+'</strong></div><div class="line row"><span>원화 잔고 (주문 잠금 포함)</span><strong>'+money(a["cash"])+'</strong></div><div class="row"><span>총 보유자산 (원화 포함)</span><strong>'+money(a["value"]+a["cash"] if a["value"] is not None and a["cash"] is not None else None)+'</strong></div>'
+            if a["value"] is None or a["pnl"] is None:
+                body+='<p class="warn">일부 시세 또는 매수단가 미확인 · 전체 합계 미확정</p><div class="line row"><span>시세 확인분 평가금액</span><strong>'+money(a["known_value"])+'</strong></div><div class="row"><span>원가·시세 확인분 손익 / 수익률</span><strong>'+money(a["known_pnl"],True)+' / '+rate(a["known_rate"])+'</strong></div>'
+            if a["missing"]: body+='<p class="warn">시세 미확인: '+e(", ".join(a["missing"]))+'</p>'
+            if a["estimated"]: body+='<p class="sub">BTC/USDT 거래쌍의 원화 환산 추정치: '+e(", ".join(a["estimated"]))+' · 거래소 앱의 평가 기준과 다를 수 있습니다.</p>'
         body+='</section>'
         if a["status"]=="connected":
             body+='<section><h2>보유 코인</h2>'
             if not a["holdings"]: body+='<p class="sub">'+("보유 코인 없음" if a["complete"] else "확인된 보유 코인 없음 · 일부 조회 미완료")+'</p>'
             for h in a["holdings"]:
-                body+='<div class="line"><div class="row"><strong>'+e(h["currency"])+'</strong><strong>'+money(h["value"])+'</strong></div><div class="row"><small>수량 '+qty(h["q"])+' · 평균 '+money(h["avg"])+' · 현재 '+money(h["current"])+'</small><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+'</strong></div></div>'
+                body+='<div class="line"><div class="row"><strong>'+e(h["currency"])+'</strong><strong>'+money(h["value"])+'</strong></div><div class="row"><small>수량 '+qty(h["q"])+' · 평균 '+money(h["avg"])+' · 현재 '+money(h["current"])+'</small><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+' / '+rate(h["rate"])+'</strong></div><small>매수금액 '+money(h["cost"])+' · '+e({"KRW":"원화 시세","BTC":"BTC 원화 환산 추정","USDT":"USDT 원화 환산 추정"}.get(h["price_source"],"시세 미확인"))+'</small></div>'
             body+='</section><section><h2>최근 종료 주문</h2><p class="sub">최근 30일 중 조회된 최대 100건 · 주문 생성일 기준 · 전체 체결 장부나 실현손익이 아닙니다.</p>'
             if not a["orders_ok"]: body+='<p class="warn">최근 주문 조회 미완료. 주문 조회 권한과 API 규격을 확인해야 합니다.</p>'
             elif not a["orders"]: body+='<p class="sub">조회된 체결 주문 없음</p>'
@@ -793,6 +842,14 @@ def test_exchange():
     a=normalize_coin_balances(rows,{"KRW-BTC":Decimal(12)})
     assert a["value"]==36 and a["pnl"]==6 and a["cash"]==120
     assert normalize_coin_balances(rows,{})["value"] is None
+    alt=rows+[dict(currency="XEM",balance="10",locked="0",avg_buy_price="20",unit_currency="KRW")]
+    prices,origins=resolve_coin_prices(alt,{"KRW-BTC":Decimal(100),"BTC-XEM":Decimal("0.3")})
+    cross=normalize_coin_balances(alt,prices,origins)
+    assert cross["value"]==600 and cross["cost"]==230 and cross["estimated"]==["XEM"]
+    partial=normalize_coin_balances(alt,{"KRW-BTC":Decimal(12)})
+    assert partial["value"] is None and partial["known_value"]==36 and partial["known_pnl"]==6 and partial["missing"]==["XEM"]
+    direct,origin=resolve_coin_prices(alt,{"KRW-XEM":Decimal(8),"BTC-XEM":Decimal(1),"KRW-BTC":Decimal(100)})
+    assert direct["KRW-XEM"]==8 and origin["XEM"]=="KRW"
     assert combined_metric([dict(status="connected",value=Decimal(1)),dict(status="unconfigured")],"value") is None
     assert combined_metric([dict(status="connected",value=Decimal(1)),dict(status="connected",value=Decimal(2))],"value")==3
     assert all(x in account_nav("all") for x in ("전체","미니스탁","업비트","빗썸"))
