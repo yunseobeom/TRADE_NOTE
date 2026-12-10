@@ -5,6 +5,7 @@ import base64
 import hashlib
 import uuid
 from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError
 from urllib.parse import urlencode, unquote
 import datetime as dt
 import hmac
@@ -21,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.5"
+VERSION = "0.8.6"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -728,9 +729,13 @@ def recent_exchange_orders(source,month=None):
     # Bounded, read-only monthly queries. API retention is not guaranteed.
     month=month or available_months()[-1]
     start,end=order_month_bounds(month)
-    result=[];seen=set();partial=False
+    result=[];seen=set();partial=False; errors=set(); successes=0; raw_count=0; newest=None
+    def note_error(exc):
+        if isinstance(exc,HTTPError): errors.add("HTTP_"+str(exc.code))
+        elif isinstance(exc,TimeoutError): errors.add("TIMEOUT")
+        else: errors.add("REQUEST_OR_FORMAT")
     def add(rows):
-        nonlocal partial
+        nonlocal partial,newest
         for row in rows:
             try:
                 ident=str(row["uuid"])
@@ -742,39 +747,56 @@ def recent_exchange_orders(source,month=None):
                 created=dt.datetime.fromisoformat(str(row["created_at"]).replace("Z","+00:00"))
                 if created.tzinfo is None: raise ValueError("time")
                 created=created.astimezone(KST)
+                if newest is None or created>newest: newest=created
                 if not start<=created<end: continue
                 seen.add(ident)
                 result.append(dict(id=hashlib.sha256((source+":"+ident).encode()).hexdigest(),market=market,side=side,q=volume,created=created,fee=optional_num(row,"paid_fee")))
             except (KeyError,ValueError,TypeError,InvalidOperation): partial=True
     calls=0
     def request_rows(path,params):
-        nonlocal calls
+        nonlocal calls,successes,raw_count
         if calls>=12: raise ValueError("request budget")
         calls+=1
         rows=exchange_get(source,path,params,True)
         if not isinstance(rows,list): raise ValueError("invalid orders")
+        successes+=1;raw_count+=len(rows)
         return rows
     if source=="upbit":
         def window(lo,hi):
             nonlocal partial
             if lo>=hi: return
             try:
-                rows=request_rows("/v1/orders/closed",{"limit":100,"order_by":"desc","start_time":lo.isoformat(timespec="milliseconds"),"end_time":(hi-dt.timedelta(milliseconds=1)).isoformat(timespec="milliseconds")})
+                # Upbit documents ISO-8601 and Unix milliseconds. Prefer UTC
+                # timestamps without timezone "+"; retry numeric milliseconds on 400.
+                stop=hi-dt.timedelta(milliseconds=1)
+                params={"limit":100,"order_by":"desc","start_time":lo.astimezone(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00","Z"),"end_time":stop.astimezone(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00","Z")}
+                try:
+                    rows=request_rows("/v1/orders/closed",params)
+                except HTTPError as exc:
+                    if exc.code!=400: raise
+                    params["start_time"]=int(lo.timestamp()*1000)
+                    params["end_time"]=int(stop.timestamp()*1000)
+                    rows=request_rows("/v1/orders/closed",params)
                 add(rows)
                 if len(rows)>=100:
                     if hi-lo>dt.timedelta(minutes=1) and calls<10:
                         mid=lo+(hi-lo)/2
                         window(lo,mid);window(mid,hi)
                     else: partial=True
-            except Exception: partial=True
+            except Exception as exc:
+                note_error(exc);partial=True
         lo=start
-        while lo<end and calls<12:
+        while lo<end and calls<11:
             hi=min(end,lo+dt.timedelta(days=6))
             window(lo,hi);lo=hi
+            if errors.intersection({"HTTP_401","HTTP_403","HTTP_429"}): break
         if lo<end: partial=True
-        if partial and month==available_months()[-1] and not result:
+        # The default recent-orders query independently checks current history.
+        # It cannot establish full monthly coverage.
+        if not result and not errors.intersection({"HTTP_401","HTTP_403","HTTP_429"}) and calls<12:
             try: add(request_rows("/v1/orders/closed",{"limit":100,"order_by":"desc"}))
-            except Exception: pass
+            except Exception as exc: note_error(exc)
+            if result: partial=True
     else:
         page=1; reached=False; previous=None
         while page<=12:
@@ -792,9 +814,11 @@ def recent_exchange_orders(source,month=None):
                 if len(rows)<100 or (times and min(times)<start):
                     reached=True;break
                 page+=1
-            except Exception: partial=True;break
+            except Exception as exc: note_error(exc);partial=True;break
         if not reached: partial=True
-    return sorted(result,key=lambda r:r["created"],reverse=True),not partial
+    diagnostic=dict(calls=calls,successes=successes,errors=sorted(errors),raw_count=raw_count,newest_month=newest.strftime("%Y-%m") if newest else None)
+    print("TRADE_NOTE_ORDER_CHECK "+json.dumps(dict(source=source,month=month,matched=len(result),complete=not partial,calls=calls,successes=successes,errors=sorted(errors)),ensure_ascii=True),flush=True)
+    return sorted(result,key=lambda r:r["created"],reverse=True),not partial,diagnostic
 
 def exchange_snapshot(source,force=False,month=None):
     month=month or available_months()[-1]
@@ -817,9 +841,9 @@ def exchange_snapshot(source,force=False,month=None):
         except Exception:
             return dict(status="failed")
         try:
-            result["orders"],result["orders_ok"]=recent_exchange_orders(source,month)
+            result["orders"],result["orders_ok"],result["order_diagnostic"]=recent_exchange_orders(source,month)
         except Exception:
-            result["orders"]=[];result["orders_ok"]=False
+            result["orders"]=[];result["orders_ok"]=False;result["order_diagnostic"]={"successes":0,"errors":["REQUEST_OR_FORMAT"]}
         result.update(status="connected",stamp=dt.datetime.now(KST),orders_month=month)
         EXCHANGE_CACHE[cache_key]=(result,time.monotonic())
         return result
@@ -882,7 +906,15 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
             if n_sell: body+='<small>매도 '+str(n_sell)+'</small>'
             body+='</a>' if active else '</div>'
     body+='</div><p class="sub">날짜별 조회된 매수·매도 건수입니다. 주문 생성일 기준이며 손익 색상은 원가 검증 후 적용합니다.</p>'
+    diagnostic=a.get("order_diagnostic",{})
     if partial: body+='<p class="warn">일부 또는 전체 주문 조회 미완료 · 빈 날짜는 거래가 없음을 보장하지 않습니다.</p>'
+    elif not grouped: body+='<p class="sub">선택 월에 조회된 체결 주문이 없습니다. 이전 달도 선택할 수 있습니다.</p>'
+    if diagnostic.get("errors"):
+        messages={"HTTP_401":"API 인증 또는 주문조회 권한/IP 확인 필요","HTTP_403":"주문조회 권한 또는 접근 제한 확인 필요","HTTP_400":"주문 조회 요청 규격 확인 필요","HTTP_429":"거래소 조회 제한 · 잠시 후 재조회","TIMEOUT":"거래소 응답 시간 초과"}
+        body+='<p class="warn">'+e(" · ".join(messages.get(code,"거래소 주문 응답 확인 필요") for code in diagnostic["errors"]))+'</p>'
+    latest=diagnostic.get("newest_month")
+    if latest and latest!=month and latest in months:
+        body+='<p><a class="btn light compact" href="'+url(latest)+'">조회된 최근 거래 월 '+e(latest)+' 이동</a></p>'
     body+='</section><section id="coin-detail"><h2>'+chosen.strftime("%m월 %d일")+' 매매 내역</h2>'
     rs=grouped.get(chosen,[])
     if not rs: body+='<p class="sub">조회된 주문 없음'+(' · 조회 미완료' if partial else '')+'</p>'
@@ -1203,6 +1235,39 @@ class Handler(BaseHTTPRequestHandler):
         ttl=REMEMBER_SECONDS if remember else SESSION_SECONDS
         self.reply(303,cookie="tn_session="+token+"; Max-Age="+str(ttl)+"; Path=/; Secure; HttpOnly; SameSite=Strict",location="/app")
 
+def test_order_history():
+    global exchange_get
+    original=exchange_get
+    try:
+        # Deterministic API fixture: one fill in the selected month.
+        month=available_months()[-2]
+        stamp=month+"-03T12:00:00+09:00"
+        def mock(source,path,params=None,auth=False):
+            assert source=="upbit" and path=="/v1/orders/closed" and auth
+            return [dict(uuid="fixture",market="KRW-BTC",side="bid",executed_volume="1",created_at=stamp,paid_fee="10")]
+        exchange_get=mock
+        orders,ok,diag=recent_exchange_orders("upbit",month)
+        assert len(orders)==1 and ok and diag["successes"]>0
+        def fail(*args,**kwargs):
+            raise HTTPError("https://api.upbit.com/v1/orders/closed",401,"",{},None)
+        exchange_get=fail
+        orders,ok,diag=recent_exchange_orders("upbit",month)
+        assert not orders and not ok and diag["errors"]==["HTTP_401"]
+    finally:
+        exchange_get=original
+    print("TRADE_NOTE_ORDER_SELFTEST OK "+VERSION,flush=True)
+
+def startup_order_check():
+    # One read-only current-month check on startup, no keys or account values in logs.
+    if not os.getenv("UPBIT_ACCESS_KEY") or not os.getenv("UPBIT_SECRET_KEY"): return
+    try:
+        month=available_months()[-1]
+        orders,ok,diagnostic=recent_exchange_orders("upbit",month)
+        if not orders and ok:
+            recent_exchange_orders("upbit",available_months()[-2])
+    except Exception:
+        print("TRADE_NOTE_ORDER_STARTUP_CHECK FAILED",flush=True)
+
 def test_session_tokens():
     key=b"test-only-key"
     now=1800000000
@@ -1283,7 +1348,9 @@ if __name__=="__main__":
     test_performance()
     test_exchange()
     test_session_tokens()
+    test_order_history()
     server=ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),Handler)
     threading.Thread(target=startup_check,daemon=True).start()
     threading.Thread(target=egress_probe,daemon=True).start()
+    threading.Thread(target=startup_order_check,daemon=True).start()
     server.serve_forever()
