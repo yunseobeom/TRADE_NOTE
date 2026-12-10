@@ -1,5 +1,6 @@
 """TRADE NOTE private read-only Korean stock calendar. No order endpoints or persistent account data."""
 import calendar
+import ipaddress
 import base64
 import hashlib
 import uuid
@@ -20,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -554,7 +555,7 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
             body+='<div class="line"><div class="row"><strong class="stockname">'+e(h["name"])+'</strong><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+'</strong></div><div class="row"><small>'+qty(h["q"])+'주 · 평균 '+money(h["avg"])+' · 현재 '+money(h["current"])+'</small><strong class="'+tone(h["pnl"])+'">'+rate(h["rate"])+'</strong></div></div>'
         body+='</section>'
     else:
-        body+='<section><h2>데이터 관리</h2><p class="sub">조회 기간: '+e(start)+' ~ '+e(end)+'<br>선택 월 조회 · 과거 월 최대 6시간 캐시 · 읽기 전용</p><div class="actions"><a class="btn" href="/report.json?month='+e(month)+'">JSON 검증 파일 저장</a><a class="btn light" href="/logout">로그아웃</a></div><p class="sub">JSON에 계좌번호와 종목명은 포함하지 않습니다. 실제 거래 금액은 포함됩니다.</p></section>'
+        body+='<section><h2>데이터 관리</h2><p class="sub">조회 기간: '+e(start)+' ~ '+e(end)+'<br>선택 월 조회 · 과거 월 최대 6시간 캐시 · 읽기 전용</p><div class="actions"><a class="btn" href="/report.json?month='+e(month)+'">JSON 검증 파일 저장</a><a class="btn light" href="/logout">로그아웃</a></div><p><a class="btn light" href="/egress">서버 발신 IP 확인</a></p><p class="sub">JSON에 계좌번호와 종목명은 포함하지 않습니다. 실제 거래 금액은 포함됩니다.</p></section>'
     body+='<footer>선택 월 조회 범위: '+e(start)+' ~ '+e(end)+'. 월간 손익은 해당 범위 내 증권사 일별 손익 또는 명시된 종목별 조회 손익 합산이며 평가손익과 구분합니다. 건수는 주문별 누적 체결행 기준입니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 최근 12개월을 월별로 조회합니다. 과거 월은 선택 시 조회하고 새로고침으로 갱신할 수 있습니다. 누적 보관 메뉴에서 이 기기의 저장 기록과 백업을 관리합니다. 앱을 닫으면 자동 수집하지 않습니다.</footer>'
     return shell(account_nav("stock")+body+archive_html("stock",data))
 
@@ -565,6 +566,41 @@ EXCHANGE_LOCK=threading.Lock()
 class NoExchangeRedirect(HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):
         return None
+
+# Public-IP echo probe: no account identifiers, credentials, or trade data are sent.
+EGRESS_LOCK=threading.Lock()
+EGRESS_RESULT=None
+
+def egress_probe(force=False):
+    global EGRESS_RESULT
+    with EGRESS_LOCK:
+        if EGRESS_RESULT and time.time()-EGRESS_RESULT["timestamp"]<60:
+            return EGRESS_RESULT
+        samples=[]; failed=0
+        for _ in range(3):
+            try:
+                req=Request("https://api.ipify.org",headers={"Accept":"text/plain","Connection":"close","User-Agent":"TRADE-NOTE-IP-check"},method="GET")
+                with build_opener(NoExchangeRedirect()).open(req,timeout=4) as response:
+                    raw=response.read(65)
+                ip=ipaddress.IPv4Address(raw.decode("ascii").strip())
+                if not ip.is_global: raise ValueError("not public")
+                samples.append(str(ip))
+            except Exception:
+                failed+=1
+        EGRESS_RESULT={"timestamp":time.time(),"observed":sorted(set(samples)),"samples":len(samples),"failed":failed}
+        print("TRADE_NOTE_EGRESS_CHECK "+json.dumps(EGRESS_RESULT),flush=True)
+        return EGRESS_RESULT
+
+def egress_page(token):
+    result=EGRESS_RESULT
+    body='<section><h2>서버 발신 IP 진단</h2><p class="sub">외부 IP 확인 서비스(api.ipify.org)에 서버 IP 확인 요청만 전송합니다. 계좌 정보와 API 키는 전송하지 않습니다.</p>'
+    if result:
+        body+='<p>측정 시각: '+e(dt.datetime.fromtimestamp(result["timestamp"],KST).strftime("%Y-%m-%d %H:%M:%S KST"))+'</p><p>성공 '+str(result["samples"])+'/3회</p>'
+        for ip in result["observed"]: body+='<div class="line"><strong>'+e(ip)+'</strong></div>'
+        if not result["observed"]: body+='<p class="warn">IP 확인 실패</p>'
+    else: body+='<p>아직 측정 결과가 없습니다.</p>'
+    body+='<p class="warn">관측된 IP는 고정 IP가 아닙니다. 재시작 또는 요청 대상에 따라 달라질 수 있으며 업비트 연결을 보장하지 않습니다.</p><form method="post" action="/egress"><input type="hidden" name="csrf" value="'+e(refresh_csrf(token))+'"><button class="btn" type="submit">IP 다시 확인</button></form><p><a href="/app">돌아가기</a></p></section>'
+    return shell(body)
 
 def exchange_jwt(access,secret,params=None,bithumb=False):
     payload=dict(access_key=access,nonce=str(uuid.uuid4()))
@@ -873,6 +909,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.reply(503,"{}",mime="application/json");return
             return
+        if path=="/egress":
+            if not token:
+                self.reply(303,location="/");return
+            self.reply(200,egress_page(token));return
         if path=="/report.json":
             if not token:
                 self.reply(303,location="/");return
@@ -901,6 +941,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         global LAST_LOGIN
         path=urlsplit(self.path).path.rstrip("/")
+        if path=="/egress":
+            token=valid_session(self.headers.get("Cookie"))
+            if not token:
+                self.reply(303,location="/");return
+            try: n=int(self.headers.get("Content-Length","0"))
+            except ValueError: n=0
+            if not 0<n<=2048:
+                self.reply(400,"Invalid request",mime="text/plain");return
+            q=parse_qs(self.rfile.read(n).decode("utf-8",errors="replace"))
+            if not valid_refresh_csrf(token,q.get("csrf",[""])[0]):
+                self.reply(403,"Invalid request",mime="text/plain");return
+            egress_probe();self.reply(303,location="/egress");return
         if path=="/refresh":
             token=valid_session(self.headers.get("Cookie"))
             if not token:
@@ -1007,4 +1059,5 @@ if __name__=="__main__":
     test_exchange()
     server=ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),Handler)
     threading.Thread(target=startup_check,daemon=True).start()
+    threading.Thread(target=egress_probe,daemon=True).start()
     server.serve_forever()
