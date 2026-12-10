@@ -21,11 +21,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.4"
+VERSION = "0.8.5"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
-SESSIONS = {}
+SESSIONS = {}  # In-process logout revocations; never stores passwords.
+SESSION_SECONDS = 12*60*60
+REMEMBER_SECONDS = 7*24*60*60
 MONTH_CACHE = {}
 HOLDINGS_CACHE = None
 HOLDINGS_TIME = 0.0
@@ -40,7 +42,7 @@ def shell(body):
     return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true">T</div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main><script src="/archive.js" defer></script></html>'
 
 def login_page(message=""):
-    return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 매도 확정 손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 로그인 최대 12시간 유지 · Safari 암호 자동완성 사용 가능</small></section>')
+    return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 매도 확정 손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><label style="display:flex;align-items:center;gap:8px;margin:0 0 14px"><input type="checkbox" name="remember" value="1" style="width:auto;margin:0">이 개인 기기에서 7일간 로그인 유지</label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 기본 12시간 · 개인 기기 선택 시 7일 유지 · 공용 기기에서는 선택하지 마세요. Safari 암호 자동완성 사용 가능</small></section>')
 
 def dec(value):
     if value is None or str(value).strip() == "":
@@ -1011,15 +1013,49 @@ def monthly_page():
     body=account_nav("all")+'<section><h2>월별 투자 성과</h2><p class="sub">월초·월말 전체 자산과 외부 입출금으로 계산합니다. 이번 달은 현재까지의 성과입니다. 자동 잔액 이력 및 입출금 수집은 아직 미지원입니다.</p><form id="monthly-form"><label>계좌<select id="mp-source"><option value="all">전체 (세 계좌 합산)</option><option value="stock">미니스탁</option><option value="upbit">업비트</option><option value="bithumb">빗썸</option></select></label><label>월<select id="mp-month">'+options+'</select></label><label>기간 시작 전체 자산 (원, 현금 포함)<input required type="number" min="0" step="any" id="mp-start"></label><label>기간 종료 전체 자산 (원, 현금 포함)<input required type="number" min="0" step="any" id="mp-end"></label><label>외부 입출금 (날짜, 금액 / 입금 +, 출금 -)<textarea id="mp-flows" rows="4" placeholder="2026-12-05,500000&#10;2026-12-08,-100000" style="width:100%;font:inherit"></textarea></label><p class="sub">입출금 없음이면 비워 두세요. 계좌 내부 매매는 입출금이 아닙니다. 전체 계좌 합산 시 계좌 간 이체는 제외합니다.</p><button type="submit">계산 및 이 기기에 저장</button></form><div id="mp-result" aria-live="polite"></div></section><section><h2>최근 12개월 기록</h2><div id="mp-history"></div><p class="sub">직접 입력한 값 기반의 추정 수익률이며 시간 가중 입출금 방식(Modified Dietz)을 사용합니다. 입력하지 않은 월은 미확인입니다. 저장은 이 기기 브라우저에만 이루어집니다.</p></section><script src="/monthly.js" defer></script>'
     return shell(body)
 
+def session_key():
+    password=os.getenv("TRADE_NOTE_DIAG_KEY","")
+    if len(password)<24: raise ValueError("unconfigured")
+    return hmac.new(password.encode(),b"TRADE_NOTE_SESSION_V2",hashlib.sha256).digest()
+
+def signed_session(key,ttl,now=None):
+    if ttl not in (SESSION_SECONDS,REMEMBER_SECONDS): raise ValueError("ttl")
+    issued=int(time.time() if now is None else now)
+    payload=str(issued)+"."+str(issued+ttl)+"."+secrets.token_urlsafe(32)
+    return payload+"."+hmac.new(key,payload.encode("ascii"),hashlib.sha256).hexdigest()
+
+def verified_session_expiry(token,key,now=None):
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9]{1,12}\.[0-9]{1,12}\.[A-Za-z0-9_-]{43}\.[a-f0-9]{64}",token):
+        return None
+    payload,signature=token.rsplit(".",1)
+    if not hmac.compare_digest(signature,hmac.new(key,payload.encode("ascii"),hashlib.sha256).hexdigest()):
+        return None
+    issued,expiry=map(int,payload.split(".")[:2])
+    now=int(time.time() if now is None else now)
+    if issued>now or expiry<=now or expiry-issued not in (SESSION_SECONDS,REMEMBER_SECONDS): return None
+    return expiry
+
 def valid_session(cookie_header):
     try:
         jar=SimpleCookie();jar.load(cookie_header or "")
         token=jar["tn_session"].value
+        expiry=verified_session_expiry(token,session_key())
+        if expiry is None: return None
         with SESSION_LOCK:
-            expiry=SESSIONS.get(token,0)
-            return token if expiry>time.monotonic() else None
+            if token in SESSIONS: return None
+        return token
     except Exception:
         return None
+
+def revoke_session(token):
+    if not token: return
+    try: expiry=verified_session_expiry(token,session_key())
+    except Exception: return
+    with SESSION_LOCK:
+        now=time.time()
+        for k in list(SESSIONS):
+            if SESSIONS[k]<=now: SESSIONS.pop(k,None)
+        if expiry is not None: SESSIONS[token]=expiry
 
 def refresh_csrf(token):
     return hmac.new(token.encode("ascii"),b"TRADE_NOTE_REFRESH_V1","sha256").hexdigest()
@@ -1027,15 +1063,8 @@ def refresh_csrf(token):
 def valid_refresh_csrf(token,value):
     return bool(token and isinstance(value,str) and len(value)==64 and hmac.compare_digest(refresh_csrf(token).encode("ascii"),value.encode("utf-8")))
 
-def create_session():
-    with SESSION_LOCK:
-        now=time.monotonic()
-        for k in list(SESSIONS):
-            if SESSIONS[k]<=now: SESSIONS.pop(k,None)
-        if len(SESSIONS)>=10: SESSIONS.pop(next(iter(SESSIONS)))
-        token=secrets.token_urlsafe(32)
-        SESSIONS[token]=now+43200
-        return token
+def create_session(remember=False):
+    return signed_session(session_key(),REMEMBER_SECONDS if remember else SESSION_SECONDS)
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
@@ -1060,8 +1089,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200,"OK",mime="text/plain");return
         token=valid_session(self.headers.get("Cookie"))
         if path=="/logout":
-            with SESSION_LOCK:
-                if token: SESSIONS.pop(token,None)
+            revoke_session(token)
             self.reply(303,cookie="tn_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",location="/");return
         if path=="/monthly.js":
             self.reply(200,MONTHLY_JS,mime="application/javascript; charset=utf-8");return
@@ -1160,7 +1188,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError: n=0
         if not 0<n<=2048:
             self.reply(400,login_page("잘못된 요청"));return
-        p=parse_qs(self.rfile.read(n).decode("utf-8",errors="replace")).get("password",[""])[0]
+        login=parse_qs(self.rfile.read(n).decode("utf-8",errors="replace"))
+        p=login.get("password",[""])[0]
+        remember=login.get("remember",[""])[0]=="1"
         expected=os.getenv("TRADE_NOTE_DIAG_KEY","")
         with SESSION_LOCK:
             now=time.monotonic()
@@ -1169,8 +1199,23 @@ class Handler(BaseHTTPRequestHandler):
             LAST_LOGIN=now
         if len(expected)<24 or not hmac.compare_digest(p.encode(),expected.encode()):
             self.reply(403,login_page("비밀번호를 확인하세요."));return
-        token=create_session()
-        self.reply(303,cookie="tn_session="+token+"; Max-Age=43200; Path=/; Secure; HttpOnly; SameSite=Strict",location="/app")
+        token=create_session(remember)
+        ttl=REMEMBER_SECONDS if remember else SESSION_SECONDS
+        self.reply(303,cookie="tn_session="+token+"; Max-Age="+str(ttl)+"; Path=/; Secure; HttpOnly; SameSite=Strict",location="/app")
+
+def test_session_tokens():
+    key=b"test-only-key"
+    now=1800000000
+    for ttl in (SESSION_SECONDS,REMEMBER_SECONDS):
+        token=signed_session(key,ttl,now)
+        assert verified_session_expiry(token,key,now)==now+ttl
+        assert verified_session_expiry(token,key,now+ttl-1)==now+ttl
+        assert verified_session_expiry(token,key,now+ttl) is None
+        assert verified_session_expiry(token,key,now-1) is None
+        assert verified_session_expiry(token,b"rotated-key",now) is None
+        assert verified_session_expiry(token[:-1]+("1" if token[-1]!="1" else "0"),key,now) is None
+        assert verified_session_expiry("invalid",key,now) is None
+    print("TRADE_NOTE_SESSION_SELFTEST OK "+VERSION,flush=True)
 
 def test_refresh_http():
     # Exercise the actual handler through its loopback HTTP listener; no secrets or payloads are logged.
@@ -1197,7 +1242,7 @@ def test_refresh_http():
         assert post(csrf,"null",False)[0]==303
         return True
     finally:
-        with SESSION_LOCK: SESSIONS.pop(token,None)
+        revoke_session(token)
 
 def startup_check():
     try:
@@ -1237,6 +1282,7 @@ def startup_check():
 if __name__=="__main__":
     test_performance()
     test_exchange()
+    test_session_tokens()
     server=ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),Handler)
     threading.Thread(target=startup_check,daemon=True).start()
     threading.Thread(target=egress_probe,daemon=True).start()
