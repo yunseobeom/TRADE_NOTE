@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.2"
+VERSION = "0.8.3"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -40,7 +40,7 @@ def shell(body):
     return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true">T</div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main><script src="/archive.js" defer></script></html>'
 
 def login_page(message=""):
-    return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 실현손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 로그인 최대 12시간 유지 · Safari 암호 자동완성 사용 가능</small></section>')
+    return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 매도 확정 손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 로그인 최대 12시간 유지 · Safari 암호 자동완성 사용 가능</small></section>')
 
 def dec(value):
     if value is None or str(value).strip() == "":
@@ -357,7 +357,7 @@ def performance_chart(summary):
     def y(v): return 12+104*float((high-v)/span)
     coords=" ".join(f"{x(i):.2f},{y(v):.2f}" for i,v in enumerate(values))
     zero=y(Decimal(0))
-    return ('<svg viewBox="0 0 320 128" width="100%" role="img" aria-label="월별 누적 실현손익 그래프" xmlns="http://www.w3.org/2000/svg">'
+    return ('<svg viewBox="0 0 320 128" width="100%" role="img" aria-label="월별 누적 매도 확정 손익 그래프" xmlns="http://www.w3.org/2000/svg">'
             f'<line x1="12" x2="308" y1="{zero:.2f}" y2="{zero:.2f}" stroke="#b8c5d5" stroke-dasharray="4 4"/>'
             f'<polyline points="{coords}" fill="none" stroke="#315f9c" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>'
             f'<circle cx="{x(len(values)-1):.2f}" cy="{y(values[-1]):.2f}" r="3.5" fill="#315f9c"/></svg>'
@@ -367,7 +367,7 @@ def performance_chart(summary):
 def render_performance(data,months,month):
     a=performance_summary(data)
     body='<section><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="performance"><label for="perfmonth">분석할 월</label><select id="perfmonth" name="month">'+''.join('<option value="'+e(mon)+'"'+(' selected' if mon==month else '')+'>'+e(mon[:4]+'년 '+str(int(mon[5:]))+'월')+'</option>' for mon in reversed(months))+'</select><button class="btn light compact" type="submit">이동</button></form></section>'
-    body+='<section class="hero"><small>'+e(month)+' · 검증된 월간 실현손익</small><div class="amount '+tone(a["realized_total"])+'">'+money(a["realized_total"],True)+'</div><small>'+("일별 손익·종목별 손익·매도 수량 대조 일치" if a["verified"] else "대조 미완료 · 확정 손익 표시 보류")+'</small></section>'
+    body+='<section class="hero"><small>'+e(month)+' · 검증된 월간 매도 확정 손익</small><div class="amount '+tone(a["realized_total"])+'">'+money(a["realized_total"],True)+'</div><small>'+("일별 손익·종목별 손익·매도 수량 대조 일치" if a["verified"] else "대조 미완료 · 확정 손익 표시 보류")+'</small></section>'
     body+='<section><h2>월간 누적 손익</h2>'+performance_chart(a)+'</section>'
     body+='<section><h2>매도 성과 분석</h2><p class="sub">같은 날짜·종목의 매도 손익을 합친 1건 기준입니다. 개별 매매 완료 건수와 다를 수 있습니다.</p>'
     if not a["sale_coverage"]:
@@ -380,7 +380,7 @@ def render_performance(data,months,month):
             n=a["sale_groups"]
             body+='<div role="img" aria-label="수익 손실 본전 비율" style="height:10px;display:flex;overflow:hidden;border-radius:8px;background:#edf1f7">'+''.join('<span style="background:'+c+';width:'+str(100*a[k]/n)+'%"></span>' for k,c in (("wins","#087d59"),("losses","#c13748"),("flat","#aab8ca")))+'</div>'
         body+='<div class="line row"><span>평균 수익금</span><strong class="gain">'+money(a["avg_win"],True)+'</strong></div><div class="line row"><span>평균 손실금</span><strong class="loss">'+money(a["avg_loss"],True)+'</strong></div>'
-    body+='<p class="sub">매도 수량이 없는 수수료 등은 승률에는 포함하지 않으며, 월간 누적 실현손익에는 증권사 일별 손익으로 반영됩니다. 현재 보유종목의 평가손익은 별도입니다.</p></section>'
+    body+='<p class="sub">매도 수량이 없는 수수료 등은 승률에는 포함하지 않으며, 월간 누적 매도 확정 손익에는 증권사 일별 손익으로 반영됩니다. 현재 보유종목의 보유 중 손익은 별도입니다.</p></section>'
     return body
 
 def test_performance():
@@ -477,7 +477,7 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
     shown=displayed_profit(data)
     ds=[v["pnl"] for d,v in shown["values"].items() if in_month(d)]
     month_pnl=shown["total"]
-    pnl_label="조회기간 내 실현손익" if shown["source"]=="broker_daily" else "종목별 조회 손익 합계" if shown["source"]=="item_sum_unreconciled" else "손익 조회 미완료"
+    pnl_label="조회기간 내 매도 확정 손익" if shown["source"]=="broker_daily" else "종목별 조회 손익 합계" if shown["source"]=="item_sum_unreconciled" else "손익 조회 미완료"
     if shown["source"]=="item_sum_unreconciled" and not shown["coverage"]: pnl_label+=" (부분 자료)"
     buys=sum(t["side"]=="02" for t in ts)
     sells=sum(t["side"]=="01" for t in ts)
@@ -528,7 +528,7 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
         body+='</div><p class="sub summaryline">초록 수익 · 빨강 손실 · 날짜를 누르면 상세 내역 표시</p></section>'
         day=shown["values"].get(chosen,{})
         p=day.get("pnl")
-        body+='<section id="detail"><div class="detailhead"><div class="row"><h2>'+e(chosen.strftime("%m월 %d일"))+' 매매 내역</h2><span class="tag">선택 날짜</span></div><div class="detailpnl '+tone(p)+'">'+money(p,True)+'</div><small>'+("종목별 손익 합산 · 일별 대조 미완료" if shown["source"]=="item_sum_unreconciled" else "일별 실현손익 · "+rate(day.get("rate")))+'</small></div>'
+        body+='<section id="detail"><div class="detailhead"><div class="row"><h2>'+e(chosen.strftime("%m월 %d일"))+' 매매 내역</h2><span class="tag">선택 날짜</span></div><div class="detailpnl '+tone(p)+'">'+money(p,True)+'</div><small>'+("종목별 손익 합산 · 일별 대조 미완료" if shown["source"]=="item_sum_unreconciled" else "일별 매도 확정 손익 · "+rate(day.get("rate")))+'</small></div>'
         entries=sorted((t for t in ts if t["day"]==chosen),key=lambda t:t["t"])
         for t in entries:
             buy=t["side"]=="02"
@@ -542,21 +542,21 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
         elif audit.get("all_item_difference") not in (None,Decimal(0)):
             body+='<p class="warn">증권사 일별 손익과 종목별 합계 차이 '+money(audit["all_item_difference"],True)+' (확인 필요)</p>'
         for t in (t for t in data["profits"] if t["day"]==chosen):
-            body+='<div class="line"><div class="row"><strong>'+e(t["name"])+' 실현손익</strong><strong class="'+tone(t["pnl"])+'">'+money(t["pnl"],True)+'</strong></div><small>매입 '+money(t["avg"])+' → 매도 '+money(t["sell"])+' · '+qty(t["q"])+'주 · '+rate(t["rate"])+'</small></div>'
+            body+='<div class="line"><div class="row"><strong>'+e(t["name"])+' 매도 확정 손익</strong><strong class="'+tone(t["pnl"])+'">'+money(t["pnl"],True)+'</strong></div><small>매입 '+money(t["avg"])+' → 매도 '+money(t["sell"])+' · '+qty(t["q"])+'주 · '+rate(t["rate"])+'</small></div>'
         body+='</section>'
     elif view=="performance":
         body+=render_performance(data,months,month)
     elif view=="holdings":
         hs=data["holdings"]
         total=sum((h["pnl"] for h in hs),Decimal(0)) if ok["holdings"] and hs and all(h["pnl"] is not None for h in hs) else None
-        body+='<section class="hero"><small>현재 보유종목 평가손익 합계</small><div class="amount '+tone(total)+'">'+money(total,True)+'</div><small>보유잔고 '+count(len(hs),ok["holdings"])+'건 · 미실현손익</small></section><section><div class="row"><h2>보유 종목</h2><span class="tag">'+count(len(hs),ok["holdings"])+'건</span></div>'
+        body+='<section class="hero"><small>현재 보유종목 보유 중 손익 합계</small><div class="amount '+tone(total)+'">'+money(total,True)+'</div><small>보유잔고 '+count(len(hs),ok["holdings"])+'건 · 미매도 확정 손익</small></section><section><div class="row"><h2>보유 종목</h2><span class="tag">'+count(len(hs),ok["holdings"])+'건</span></div>'
         if not hs: body+='<p class="sub">조회된 보유종목이 없습니다.</p>'
         for h in hs:
             body+='<div class="line"><div class="row"><strong class="stockname">'+e(h["name"])+'</strong><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+'</strong></div><div class="row"><small>'+qty(h["q"])+'주 · 평균 '+money(h["avg"])+' · 현재 '+money(h["current"])+'</small><strong class="'+tone(h["pnl"])+'">'+rate(h["rate"])+'</strong></div></div>'
         body+='</section>'
     else:
         body+='<section><h2>데이터 관리</h2><p class="sub">조회 기간: '+e(start)+' ~ '+e(end)+'<br>선택 월 조회 · 과거 월 최대 6시간 캐시 · 읽기 전용</p><div class="actions"><a class="btn" href="/report.json?month='+e(month)+'">JSON 검증 파일 저장</a><a class="btn light" href="/logout">로그아웃</a></div><p><a class="btn light" href="/egress">서버 발신 IP 확인</a></p><p class="sub">JSON에 계좌번호와 종목명은 포함하지 않습니다. 실제 거래 금액은 포함됩니다.</p></section>'
-    body+='<footer>선택 월 조회 범위: '+e(start)+' ~ '+e(end)+'. 월간 손익은 해당 범위 내 증권사 일별 손익 또는 명시된 종목별 조회 손익 합산이며 평가손익과 구분합니다. 건수는 주문별 누적 체결행 기준입니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 최근 12개월을 월별로 조회합니다. 과거 월은 선택 시 조회하고 새로고침으로 갱신할 수 있습니다. 누적 보관 메뉴에서 이 기기의 저장 기록과 백업을 관리합니다. 앱을 닫으면 자동 수집하지 않습니다.</footer>'
+    body+='<footer>선택 월 조회 범위: '+e(start)+' ~ '+e(end)+'. 월간 손익은 해당 범위 내 증권사 일별 손익 또는 명시된 종목별 조회 손익 합산이며 보유 중 손익과 구분합니다. 건수는 주문별 누적 체결행 기준입니다. 같은 계좌의 다른 채널 거래도 포함될 수 있습니다. 최근 12개월을 월별로 조회합니다. 과거 월은 선택 시 조회하고 새로고침으로 갱신할 수 있습니다. 누적 보관 메뉴에서 이 기기의 저장 기록과 백업을 관리합니다. 앱을 닫으면 자동 수집하지 않습니다.</footer>'
     return shell(account_nav("stock")+body+archive_html("stock",data))
 
 EXCHANGES={"upbit":("업비트","https://api.upbit.com","UPBIT"),"bithumb":("빗썸","https://api.bithumb.com","BITHUMB")}
@@ -714,39 +714,95 @@ def normalize_coin_balances(rows,prices,origins=None):
     known_cost=sum((h["cost"] for h in comparable),Decimal(0))
     return dict(holdings=holdings,cash=cash if cash_complete else None,value=value,pnl=pnl,complete=complete,cost=cost,rate=pnl*100/cost if pnl is not None and cost else None,known_value=known_value,known_pnl=known_pnl,known_rate=known_pnl*100/known_cost if known_pnl is not None and known_cost else None,missing=[h["currency"] for h in holdings if h["value"] is None],estimated=[h["currency"] for h in holdings if h["price_source"] in ("BTC","USDT")])
 
-def recent_exchange_orders(source):
-    # Exchange-specific recent-order endpoint; not a full fill ledger or P&L source.
-    if source=="upbit":
-        path="/v1/orders/closed"
-        params={"limit":100,"order_by":"desc"}
-    else:
-        path="/v1/orders"
-        params={"state":"done","limit":100,"page":1,"order_by":"desc"}
-    rows=exchange_get(source,path,params,True)
-    if not isinstance(rows,list): raise ValueError("invalid orders")
-    result=[];seen=set()
-    for row in rows:
-        try:
-            ident=str(row["uuid"])
-            if not ident or ident in seen: continue
-            market=str(row["market"]);side=str(row["side"])
-            if not re.fullmatch(r"[A-Z0-9]{1,20}-[A-Z0-9]{1,20}",market) or side not in ("ask","bid"): continue
-            volume=dec(row["executed_volume"])
-            if volume<=0: continue
-            created=dt.datetime.fromisoformat(str(row["created_at"]).replace("Z","+00:00"))
-            if created.tzinfo is None: continue
-            if created.astimezone(KST).date()<dt.datetime.now(KST).date()-dt.timedelta(days=29): continue
-            seen.add(ident)
-            result.append(dict(id=hashlib.sha256((source+":"+ident).encode()).hexdigest(),market=market,side=side,q=volume,created=created.astimezone(KST),fee=optional_num(row,"paid_fee")))
-        except (KeyError,ValueError,TypeError,InvalidOperation): continue
-    return sorted(result,key=lambda r:r["created"],reverse=True)
+def order_month_bounds(month, today=None):
+    today=today or dt.datetime.now(KST)
+    choices=available_months(today.date())
+    if month not in choices: raise ValueError("month")
+    start=dt.datetime.fromisoformat(month+"-01").replace(tzinfo=KST)
+    end=min(today,dt.datetime.combine(month_shift(start.date(),1),dt.time(),KST))
+    return start,end
 
-def exchange_snapshot(source,force=False):
+def recent_exchange_orders(source,month=None):
+    # Bounded, read-only monthly queries. API retention is not guaranteed.
+    month=month or available_months()[-1]
+    start,end=order_month_bounds(month)
+    result=[];seen=set();partial=False
+    def add(rows):
+        nonlocal partial
+        for row in rows:
+            try:
+                ident=str(row["uuid"])
+                if not ident or ident in seen: continue
+                market=str(row["market"]);side=str(row["side"])
+                if not re.fullmatch(r"[A-Z0-9]{1,20}-[A-Z0-9]{1,20}",market) or side not in ("ask","bid"): raise ValueError("order")
+                volume=dec(row["executed_volume"])
+                if volume<=0: continue
+                created=dt.datetime.fromisoformat(str(row["created_at"]).replace("Z","+00:00"))
+                if created.tzinfo is None: raise ValueError("time")
+                created=created.astimezone(KST)
+                if not start<=created<end: continue
+                seen.add(ident)
+                result.append(dict(id=hashlib.sha256((source+":"+ident).encode()).hexdigest(),market=market,side=side,q=volume,created=created,fee=optional_num(row,"paid_fee")))
+            except (KeyError,ValueError,TypeError,InvalidOperation): partial=True
+    calls=0
+    def request_rows(path,params):
+        nonlocal calls
+        if calls>=12: raise ValueError("request budget")
+        calls+=1
+        rows=exchange_get(source,path,params,True)
+        if not isinstance(rows,list): raise ValueError("invalid orders")
+        return rows
+    if source=="upbit":
+        def window(lo,hi):
+            nonlocal partial
+            if lo>=hi: return
+            try:
+                rows=request_rows("/v1/orders/closed",{"limit":100,"order_by":"desc","start_time":lo.isoformat(timespec="milliseconds"),"end_time":(hi-dt.timedelta(milliseconds=1)).isoformat(timespec="milliseconds")})
+                add(rows)
+                if len(rows)>=100:
+                    if hi-lo>dt.timedelta(minutes=1) and calls<10:
+                        mid=lo+(hi-lo)/2
+                        window(lo,mid);window(mid,hi)
+                    else: partial=True
+            except Exception: partial=True
+        lo=start
+        while lo<end and calls<12:
+            hi=min(end,lo+dt.timedelta(days=6))
+            window(lo,hi);lo=hi
+        if lo<end: partial=True
+        if partial and month==available_months()[-1] and not result:
+            try: add(request_rows("/v1/orders/closed",{"limit":100,"order_by":"desc"}))
+            except Exception: pass
+    else:
+        page=1; reached=False; previous=None
+        while page<=12:
+            try:
+                rows=request_rows("/v1/orders",{"state":"done","limit":100,"page":page,"order_by":"desc"})
+                ids=tuple(str(r.get("uuid","")) for r in rows if isinstance(r,dict))
+                if ids and ids==previous: partial=True;break
+                previous=ids
+                add(rows)
+                times=[]
+                for r in rows:
+                    t=dt.datetime.fromisoformat(str(r["created_at"]).replace("Z","+00:00"))
+                    if t.tzinfo is None: raise ValueError("time")
+                    times.append(t)
+                if len(rows)<100 or (times and min(times)<start):
+                    reached=True;break
+                page+=1
+            except Exception: partial=True;break
+        if not reached: partial=True
+    return sorted(result,key=lambda r:r["created"],reverse=True),not partial
+
+def exchange_snapshot(source,force=False,month=None):
+    month=month or available_months()[-1]
+    if month not in available_months(): month=available_months()[-1]
+    cache_key=(source,month)
     _,_,prefix=EXCHANGES[source]
     if not os.getenv(prefix+"_ACCESS_KEY") or not os.getenv(prefix+"_SECRET_KEY"):
         return dict(status="unconfigured")
     with EXCHANGE_LOCK:
-        old=EXCHANGE_CACHE.get(source); now=time.monotonic()
+        old=EXCHANGE_CACHE.get(cache_key); now=time.monotonic()
         if old and now-old[1]<(10 if force else 120): return old[0]
         try:
             rows=exchange_get(source,"/v1/accounts",auth=True)
@@ -759,16 +815,16 @@ def exchange_snapshot(source,force=False):
         except Exception:
             return dict(status="failed")
         try:
-            result["orders"]=recent_exchange_orders(source);result["orders_ok"]=True
+            result["orders"],result["orders_ok"]=recent_exchange_orders(source,month)
         except Exception:
             result["orders"]=[];result["orders_ok"]=False
-        result.update(status="connected",stamp=dt.datetime.now(KST))
-        EXCHANGE_CACHE[source]=(result,time.monotonic())
+        result.update(status="connected",stamp=dt.datetime.now(KST),orders_month=month)
+        EXCHANGE_CACHE[cache_key]=(result,time.monotonic())
         return result
 
 def account_nav(source="stock"):
     links=(("all","전체"),("stock","미니스탁"),("upbit","업비트"),("bithumb","빗썸"))
-    return '<div class="row"><a href="/app?view=archive">누적 보관</a><small>기기 저장 · 백업</small></div><nav class="tabs" aria-label="계좌 선택">'+''.join('<a class="'+("active" if source==key else "")+'" href="'+("/app" if key=="stock" else "/app?view=accounts&amp;source="+key)+'"'+(' aria-current="page"' if key==source else '')+'>'+label+'</a>' for key,label in links)+'</nav>'
+    return '<div class="row"><a href="/app?view=archive">누적 보관</a><a href="/app?view=monthly">월별 투자 성과</a></div><nav class="tabs" aria-label="계좌 선택">'+''.join('<a class="'+("active" if source==key else "")+'" href="'+("/app" if key=="stock" else "/app?view=accounts&amp;source="+key)+'"'+(' aria-current="page"' if key==source else '')+'>'+label+'</a>' for key,label in links)+'</nav>'
 
 def stock_account_summary(data):
     if data is None or not data["ok"]["holdings"]: return dict(status="failed")
@@ -782,11 +838,12 @@ def combined_metric(accounts,key):
         return sum((a[key] for a in accounts),Decimal(0))
     return None
 
-def render_accounts(source,csrf,force=False):
+def render_accounts(source,csrf,force=False,month=None):
+    month=resolve_month(month)
     if source not in ("all","upbit","bithumb"): source="all"
     body=account_nav(source)
     archive_parts=[]
-    body+='<div class="row"><small>조회 전용 · 주문 및 출금 기능 없음</small><form method="post" action="/refresh" class="refreshform"><input type="hidden" name="csrf" value="'+e(csrf)+'"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><button class="btn light compact" type="submit">↻ 새로고침</button></form></div>'
+    body+='<div class="row"><small>조회 전용 · 주문 및 출금 기능 없음</small><form method="post" action="/refresh" class="refreshform"><input type="hidden" name="csrf" value="'+e(csrf)+'"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><input type="hidden" name="month" value="'+e(month)+'"><button class="btn light compact" type="submit">↻ 새로고침</button></form></div>'
     if source=="all":
         try:
             data=refresh_snapshot()[0] if force else snapshot()
@@ -797,16 +854,16 @@ def render_accounts(source,csrf,force=False):
         archive_parts.extend(archive_html(src,a) for src,(_,a) in zip(("upbit","bithumb"),accounts[1:]))
         value=combined_metric([a for _,a in accounts],"value")
         pnl=combined_metric([a for _,a in accounts],"pnl")
-        body+='<section class="hero"><small>세 계좌 보유 주식·코인 평가금액 (현금 제외)</small><div class="amount">'+money(value)+'</div><small>평가손익 합계</small><div class="amount '+tone(pnl)+'">'+money(pnl,True)+'</div><small>'+("모든 계좌에서 확인된 값" if value is not None else "미연동 또는 평가금액 미확인 계좌 있음 · 합산 보류")+'</small></section>'
+        body+='<section class="hero"><small>세 계좌 보유 주식·코인 평가금액 (현금 제외)</small><div class="amount">'+money(value)+'</div><small>보유 중 손익 합계</small><div class="amount '+tone(pnl)+'">'+money(pnl,True)+'</div><small>'+("모든 계좌에서 확인된 값" if value is not None else "미연동 또는 평가금액 미확인 계좌 있음 · 합산 보류")+'</small></section>'
         for label,a in accounts:
             status={"connected":"잔고 조회 성공","unconfigured":"API 미연동","failed":"조회 실패"}.get(a["status"],"조회 미완료")
-            body+='<section><div class="row"><h2>'+e(label)+'</h2><span class="tag">'+e(status)+'</span></div><div class="line row"><span>보유자산 평가금액</span><strong>'+money(a.get("value"))+'</strong></div><div class="row"><span>평가손익</span><strong class="'+tone(a.get("pnl"))+'">'+money(a.get("pnl"),True)+'</strong></div>'
+            body+='<section><div class="row"><h2>'+e(label)+'</h2><span class="tag">'+e(status)+'</span></div><div class="line row"><span>보유자산 평가금액</span><strong>'+money(a.get("value"))+'</strong></div><div class="row"><span>보유 중 손익</span><strong class="'+tone(a.get("pnl"))+'">'+money(a.get("pnl"),True)+'</strong></div>'
             if a.get("stamp"): body+='<p class="sub">조회 '+e(a["stamp"].strftime("%m/%d %H:%M:%S"))+'</p>'
             body+='</section>'
-        body+='<p class="sub">국내주식과 코인 평가금액만 비교합니다. 현금·예수금 및 실현손익 통합은 아직 제공하지 않습니다. 코인의 평균 매입가 및 평가손익은 거래소 제공 매입가 기준이며 수수료 등은 다를 수 있습니다.</p>'
+        body+='<p class="sub">국내주식과 코인 평가금액만 비교합니다. 현금·예수금 및 매도 확정 손익 통합은 아직 제공하지 않습니다. 코인의 평균 매입가 및 보유 중 손익은 거래소 제공 매입가 기준이며 수수료 등은 다를 수 있습니다.</p>'
     else:
         label,_,prefix=EXCHANGES[source]
-        a=exchange_snapshot(source,force)
+        a=exchange_snapshot(source,force,month)
         archive_parts.append(archive_html(source,a))
         body+='<section><h2>'+label+' 계좌</h2>'
         if a["status"]=="unconfigured":
@@ -814,7 +871,7 @@ def render_accounts(source,csrf,force=False):
         elif a["status"]=="failed":
             body+='<p class="warn">잔고 조회 실패. API 설정, 조회 권한 및 허용 IP를 확인하세요. 확인되지 않은 잔고는 0원으로 표시하지 않습니다.</p>'
         else:
-            body+='<p class="sub">잔고 조회 '+e(a["stamp"].strftime("%m/%d %H:%M:%S"))+'</p><div class="line row"><span>총 매수금액 (보유분)</span><strong>'+money(a["cost"])+'</strong></div><div class="line row"><span>코인 평가금액'+(" (환산 포함)" if a["estimated"] else "")+'</span><strong>'+money(a["value"])+'</strong></div><div class="line row"><span>평가손익 (수수료 제외 추정)</span><strong class="'+tone(a["pnl"])+'">'+money(a["pnl"],True)+'</strong></div><div class="line row"><span>평가수익률</span><strong class="'+tone(a["rate"])+'">'+rate(a["rate"])+'</strong></div><div class="line row"><span>원화 잔고 (주문 잠금 포함)</span><strong>'+money(a["cash"])+'</strong></div><div class="row"><span>총 보유자산 (원화 포함)</span><strong>'+money(a["value"]+a["cash"] if a["value"] is not None and a["cash"] is not None else None)+'</strong></div>'
+            body+='<p class="sub">잔고 조회 '+e(a["stamp"].strftime("%m/%d %H:%M:%S"))+'</p><div class="line row"><span>총 매수금액 (보유분)</span><strong>'+money(a["cost"])+'</strong></div><div class="line row"><span>코인 평가금액'+(" (환산 포함)" if a["estimated"] else "")+'</span><strong>'+money(a["value"])+'</strong></div><div class="line row"><span>보유 중 손익 (수수료 제외 추정)</span><strong class="'+tone(a["pnl"])+'">'+money(a["pnl"],True)+'</strong></div><div class="line row"><span>보유 중 수익률</span><strong class="'+tone(a["rate"])+'">'+rate(a["rate"])+'</strong></div><div class="line row"><span>원화 잔고 (주문 잠금 포함)</span><strong>'+money(a["cash"])+'</strong></div><div class="row"><span>총 보유자산 (원화 포함)</span><strong>'+money(a["value"]+a["cash"] if a["value"] is not None and a["cash"] is not None else None)+'</strong></div>'
             if a["value"] is None or a["pnl"] is None:
                 body+='<p class="warn">일부 시세 또는 매수단가 미확인 · 전체 합계 미확정</p><div class="line row"><span>시세 확인분 평가금액</span><strong>'+money(a["known_value"])+'</strong></div><div class="row"><span>원가·시세 확인분 손익 / 수익률</span><strong>'+money(a["known_pnl"],True)+' / '+rate(a["known_rate"])+'</strong></div>'
             if a["missing"]: body+='<p class="warn">시세 미확인: '+e(", ".join(a["missing"]))+'</p>'
@@ -825,16 +882,18 @@ def render_accounts(source,csrf,force=False):
             if not a["holdings"]: body+='<p class="sub">'+("보유 코인 없음" if a["complete"] else "확인된 보유 코인 없음 · 일부 조회 미완료")+'</p>'
             for h in a["holdings"]:
                 body+='<div class="line"><div class="row"><strong>'+e(h["currency"])+'</strong><strong>'+money(h["value"])+'</strong></div><div class="row"><small>수량 '+qty(h["q"])+' · 평균 '+money(h["avg"])+' · 현재 '+money(h["current"])+'</small><strong class="'+tone(h["pnl"])+'">'+money(h["pnl"],True)+' / '+rate(h["rate"])+'</strong></div><small>매수금액 '+money(h["cost"])+' · '+e({"KRW":"원화 시세","BTC":"BTC 원화 환산 추정","USDT":"USDT 원화 환산 추정"}.get(h["price_source"],"시세 미확인"))+'</small></div>'
-            body+='</section><section><h2>최근 종료 주문</h2><p class="sub">최근 30일 중 조회된 최대 100건 · 주문 생성일 기준 · 전체 체결 장부나 실현손익이 아닙니다.</p>'
-            if not a["orders_ok"]: body+='<p class="warn">최근 주문 조회 미완료. 주문 조회 권한과 API 규격을 확인해야 합니다.</p>'
+            body+='</section><section><h2>월별 매매 내역</h2><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><label>조회 월</label><select name="month">'+''.join('<option value="'+m+'"'+(' selected' if m==month else '')+'>'+m+'</option>' for m in reversed(available_months()))+'</select><button class="btn light compact">조회</button></form><p class="sub">최근 12개월 선택 · '+str(len(a["orders"]))+'건 조회 · 주문 생성일 기준 · 거래소 API 보존 범위 및 전체 체결 장부는 미검증</p>'
+            if not a["orders_ok"]: body+='<p class="warn">선택 월 일부 또는 전체 조회 미완료 · 조회 성공분만 표시합니다.</p>'
             elif not a["orders"]: body+='<p class="sub">조회된 체결 주문 없음</p>'
             for r in a["orders"]:
                 body+='<div class="line"><div class="row"><strong>'+e(r["market"])+'</strong><span class="tag">'+("매수" if r["side"]=="bid" else "매도")+'</span></div><div class="row"><small>'+e(r["created"].strftime("%m/%d %H:%M"))+'</small><span>체결수량 '+qty(r["q"])+'</span></div></div>'
             body+='</section>'
-    body+='<footer><a href="/app">주식 손익 달력 및 성과 분석</a> · <a href="/logout">로그아웃</a><p>거래소 API 규격과 실제 계좌 조회는 연결 후 검증해야 합니다. 실현손익은 원가 및 체결 이력 검증 후 제공할 예정입니다. 누적 보관에는 조회된 주문만 저장합니다.</p></footer>'
+    body+='<footer><a href="/app">주식 손익 달력 및 성과 분석</a> · <a href="/logout">로그아웃</a><p>거래소 API 규격과 실제 계좌 조회는 연결 후 검증해야 합니다. 매도 확정 손익은 원가 및 체결 이력 검증 후 제공할 예정입니다. 누적 보관에는 조회된 주문만 저장합니다.</p></footer>'
     return shell(body+"".join(archive_parts))
 
 def test_exchange():
+    lo,hi=order_month_bounds("2026-02",dt.datetime(2026,12,11,tzinfo=KST))
+    assert lo.day==1 and lo.month==2 and hi.month==3 and (hi-lo).days==28
     token=exchange_jwt("test","secret",{"market":"KRW-BTC"},True)
     msg,sig=token.rsplit(".",1)
     assert hmac.compare_digest(base64.urlsafe_b64decode(sig+"="*(-len(sig)%4)),hmac.new(b"secret",msg.encode(),hashlib.sha256).digest())
@@ -855,7 +914,7 @@ def test_exchange():
     assert all(x in account_nav("all") for x in ("전체","미니스탁","업비트","빗썸"))
     print("TRADE_NOTE_EXCHANGE_SELFTEST OK "+VERSION,flush=True)
 
-ARCHIVE_JS = "(()=>{\n\"use strict\";\nconst $=id=>document.getElementById(id);\nconst status=$(\"archive-status\");\nconst labels={stock:\"미니스탁\",upbit:\"업비트\",bithumb:\"빗썸\"};\nfunction say(t){if(status)status.textContent=t;else if(document.querySelector(\".tn-archive-payload\")){let el=$(\"tn-save-status\");if(!el){el=document.createElement(\"p\");el.id=\"tn-save-status\";el.className=\"sub\";document.querySelector(\"main\").append(el)}el.textContent=t}}\nfunction db(){return new Promise((resolve,reject)=>{const r=indexedDB.open(\"trade-note-archive-v1\",1);r.onupgradeneeded=()=>r.result.createObjectStore(\"records\",{keyPath:\"key\"});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction read(d){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readonly\"),r=tx.objectStore(\"records\").getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction valid(p){return p&&p.schema===1&&Object.hasOwn(labels,p.source)&&/^[a-f0-9]{64}$/.test(p.scope)&&Number.isFinite(Date.parse(p.stamp))&&Array.isArray(p.orders)&&p.orders.length<=100000&&p.orders.every(o=>o&&typeof o.name===\"string\"&&typeof o.q===\"string\"&&/^\\d{4}-\\d{2}-\\d{2}$/.test(o.day)&&typeof o.side===\"string\")&&(p.source===\"stock\"?/^\\d{4}-\\d{2}$/.test(p.month)&&Array.isArray(p.daily)&&p.orders.every(o=>o.day.startsWith(p.month)):p.orders.every(o=>/^[a-f0-9]{64}$/.test(o.id)))}\nfunction rows(p){if(!valid(p))throw Error(\"invalid\");const base=p.source+\":\"+p.scope+\":\";\nif(p.source===\"stock\")return [{...p,key:base+p.month}];\nreturn p.orders.map(o=>({schema:1,source:p.source,scope:p.scope,stamp:p.stamp,orders:[o],key:base+o.id}))}\nfunction write(d,rs){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readwrite\"),store=tx.objectStore(\"records\");tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);for(const r of rs){const req=store.get(r.key);req.onsuccess=()=>{const old=req.result;if(!old||Date.parse(r.stamp)>=Date.parse(old.stamp)){if(old&&r.source===\"stock\"&&old.pnl_status===\"verified\"&&r.pnl_status!==\"verified\"){if(old.end===r.end){r.pnl=old.pnl;r.pnl_status=old.pnl_status;r.daily=old.daily}else{r.previous_verified=old.previous_verified||{end:old.end,pnl:old.pnl,daily:old.daily}}}store.put(r)}}}})}\nfunction text(tag,t,parent){const n=document.createElement(tag);n.textContent=t;parent.append(n);return n}\nasync function show(d){if(!$(\"archive-list\"))return;const el=$(\"archive-list\");el.replaceChildren();let all=await read(d), filter=$(\"archive-source\").value;let rs=all.filter(r=>filter===\"all\"||r.source===filter);text(\"p\",\"저장된 매매/주문 \"+rs.reduce((n,r)=>n+r.orders.length,0)+\"건 · 주식 월별 기록 \"+rs.filter(r=>r.source===\"stock\").length+\"개월\",el);\nconst groups=new Map();for(const r of rs){const month=r.source===\"stock\"?r.month:r.orders[0]?.day.slice(0,7);if(!month)continue;const k=r.source+\" \"+month+\" \"+r.scope;let g=groups.get(k);if(!g){g={source:r.source,month,orders:[],pnl:null,verified:false};groups.set(k,g)}g.orders.push(...r.orders);if(r.source===\"stock\"){g.pnl=r.pnl;g.verified=r.pnl_status===\"verified\"}}\nfor(const g of [...groups.values()].sort((a,b)=>b.month.localeCompare(a.month)||a.source.localeCompare(b.source))){const det=document.createElement(\"details\");det.className=\"line\";el.append(det);text(\"summary\",labels[g.source]+\" · \"+g.month+\" · \"+g.orders.length+\"건\"+(g.pnl!==null?\" · \"+(g.verified?\"\":\"미검증 \")+g.pnl+\"원\":\"\"),det);for(const o of g.orders.sort((a,b)=>b.day.localeCompare(a.day))){text(\"p\",o.day+\" · \"+o.name+\" · \"+([\"02\",\"bid\"].includes(o.side)?\"매수\":\"매도\")+\" \"+o.q+(o.p?\" × \"+o.p+\"원\":\"\"),det)}}\n}\nasync function fetchP(source,month){const q=new URLSearchParams({source});if(month)q.set(\"month\",month);const r=await fetch(\"/archive.json?\"+q,{credentials:\"same-origin\",cache:\"no-store\"});if(!r.ok)throw Error(\"조회 실패\");return (await r.json()).payload}\nasync function sync(d){const btn=$(\"archive-sync\");btn.disabled=true;let done=0,miss=0;try{const now=new Date();const parts=new Intl.DateTimeFormat(\"en-CA\",{timeZone:\"Asia/Seoul\",year:\"numeric\",month:\"2-digit\"}).formatToParts(now);const y=Number(parts.find(p=>p.type===\"year\").value),m=Number(parts.find(p=>p.type===\"month\").value);const targets=[];for(let i=11;i>=0;i--){const a=new Date(Date.UTC(y,m-1-i,1));targets.push([\"stock\",a.toISOString().slice(0,7)])}targets.push([\"upbit\"],[\"bithumb\"]);for(const [src,mon] of targets){say(\"동기화 \"+(done+miss+1)+\"/\"+targets.length+\" · \"+labels[src]+\" \"+(mon||\"\"));try{const p=await fetchP(src,mon);if(!p){miss++;continue}await write(d,rows(p));done++}catch(e){miss++}}say(\"동기화 완료: \"+done+\"개 조회 저장 · \"+miss+\"개 미연동/미완료\");await show(d)}finally{btn.disabled=false}}\nasync function main(){if(!status&&!document.querySelector(\".tn-archive-payload\"))return;let d;try{d=await db();for(const el of document.querySelectorAll(\".tn-archive-payload\"))await write(d,rows(JSON.parse(el.dataset.payload)));say(\"기기 보관 저장 완료\");if(!status){d.close();return}await show(d);$(\"archive-source\").onchange=()=>show(d).catch(()=>say(\"저장 조회 실패\"));$(\"archive-sync\").onclick=()=>sync(d).catch(()=>say(\"동기화 중 오류\"));$(\"archive-export\").onclick=async()=>{try{const records=await read(d);const blob=new Blob([JSON.stringify({schema:\"trade-note-device-archive-1\",records},null,2)],{type:\"application/json\"});const url=URL.createObjectURL(blob),a=document.createElement(\"a\");a.href=url;a.download=\"TRADE_NOTE_backup_\"+new Date().toISOString().slice(0,10)+\".json\";a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);say(\"백업 파일 저장을 시작했습니다. 파일 앱에서 확인하세요.\")}catch(e){say(\"백업 실패\")}};$(\"archive-import\").onchange=async e=>{try{const f=e.target.files[0];if(!f)return;if(f.size>50*1024*1024)throw Error(\"size\");const b=JSON.parse(await f.text());if(b.schema!==\"trade-note-device-archive-1\"||!Array.isArray(b.records)||b.records.length>100000||!b.records.every(valid))throw Error(\"format\");if(!confirm(\"백업의 거래정보를 이 기기에 병합할까요?\"))return;await write(d,b.records.flatMap(rows));await show(d);say(\"백업 병합 완료\")}catch(e){say(\"백업 복원 실패: 파일 형식을 확인하세요.\")}finally{e.target.value=\"\"}}}catch(e){say(\"이 기기의 저장소에 접근하지 못했습니다. Safari 설정을 확인하세요.\")}}\nmain();\n})();"
+ARCHIVE_JS = "(()=>{\n\"use strict\";\nconst $=id=>document.getElementById(id);\nconst status=$(\"archive-status\");\nconst labels={stock:\"미니스탁\",upbit:\"업비트\",bithumb:\"빗썸\"};\nfunction say(t){if(status)status.textContent=t;else if(document.querySelector(\".tn-archive-payload\")){let el=$(\"tn-save-status\");if(!el){el=document.createElement(\"p\");el.id=\"tn-save-status\";el.className=\"sub\";document.querySelector(\"main\").append(el)}el.textContent=t}}\nfunction db(){return new Promise((resolve,reject)=>{const r=indexedDB.open(\"trade-note-archive-v1\",1);r.onupgradeneeded=()=>r.result.createObjectStore(\"records\",{keyPath:\"key\"});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction read(d){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readonly\"),r=tx.objectStore(\"records\").getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction valid(p){return p&&p.schema===1&&Object.hasOwn(labels,p.source)&&/^[a-f0-9]{64}$/.test(p.scope)&&Number.isFinite(Date.parse(p.stamp))&&Array.isArray(p.orders)&&p.orders.length<=100000&&p.orders.every(o=>o&&typeof o.name===\"string\"&&typeof o.q===\"string\"&&/^\\d{4}-\\d{2}-\\d{2}$/.test(o.day)&&typeof o.side===\"string\")&&(p.source===\"stock\"?/^\\d{4}-\\d{2}$/.test(p.month)&&Array.isArray(p.daily)&&p.orders.every(o=>o.day.startsWith(p.month)):p.orders.every(o=>/^[a-f0-9]{64}$/.test(o.id)))}\nfunction rows(p){if(!valid(p))throw Error(\"invalid\");const base=p.source+\":\"+p.scope+\":\";\nif(p.source===\"stock\")return [{...p,key:base+p.month}];\nreturn p.orders.map(o=>({schema:1,source:p.source,scope:p.scope,stamp:p.stamp,orders:[o],key:base+o.id}))}\nfunction write(d,rs){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readwrite\"),store=tx.objectStore(\"records\");tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);for(const r of rs){const req=store.get(r.key);req.onsuccess=()=>{const old=req.result;if(!old||Date.parse(r.stamp)>=Date.parse(old.stamp)){if(old&&r.source===\"stock\"&&old.pnl_status===\"verified\"&&r.pnl_status!==\"verified\"){if(old.end===r.end){r.pnl=old.pnl;r.pnl_status=old.pnl_status;r.daily=old.daily}else{r.previous_verified=old.previous_verified||{end:old.end,pnl:old.pnl,daily:old.daily}}}store.put(r)}}}})}\nfunction text(tag,t,parent){const n=document.createElement(tag);n.textContent=t;parent.append(n);return n}\nasync function show(d){if(!$(\"archive-list\"))return;const el=$(\"archive-list\");el.replaceChildren();let all=await read(d), filter=$(\"archive-source\").value;let rs=all.filter(r=>filter===\"all\"||r.source===filter);text(\"p\",\"저장된 매매/주문 \"+rs.reduce((n,r)=>n+r.orders.length,0)+\"건 · 주식 월별 기록 \"+rs.filter(r=>r.source===\"stock\").length+\"개월\",el);\nconst groups=new Map();for(const r of rs){const month=r.source===\"stock\"?r.month:r.orders[0]?.day.slice(0,7);if(!month)continue;const k=r.source+\" \"+month+\" \"+r.scope;let g=groups.get(k);if(!g){g={source:r.source,month,orders:[],pnl:null,verified:false};groups.set(k,g)}g.orders.push(...r.orders);if(r.source===\"stock\"){g.pnl=r.pnl;g.verified=r.pnl_status===\"verified\"}}\nfor(const g of [...groups.values()].sort((a,b)=>b.month.localeCompare(a.month)||a.source.localeCompare(b.source))){const det=document.createElement(\"details\");det.className=\"line\";el.append(det);text(\"summary\",labels[g.source]+\" · \"+g.month+\" · \"+g.orders.length+\"건\"+(g.pnl!==null?\" · \"+(g.verified?\"\":\"미검증 \")+g.pnl+\"원\":\"\"),det);for(const o of g.orders.sort((a,b)=>b.day.localeCompare(a.day))){text(\"p\",o.day+\" · \"+o.name+\" · \"+([\"02\",\"bid\"].includes(o.side)?\"매수\":\"매도\")+\" \"+o.q+(o.p?\" × \"+o.p+\"원\":\"\"),det)}}\n}\nasync function fetchP(source,month){const q=new URLSearchParams({source});if(month)q.set(\"month\",month);const r=await fetch(\"/archive.json?\"+q,{credentials:\"same-origin\",cache:\"no-store\"});if(!r.ok)throw Error(\"조회 실패\");return (await r.json()).payload}\nasync function sync(d){const btn=$(\"archive-sync\");btn.disabled=true;let done=0,miss=0;try{const now=new Date();const parts=new Intl.DateTimeFormat(\"en-CA\",{timeZone:\"Asia/Seoul\",year:\"numeric\",month:\"2-digit\"}).formatToParts(now);const y=Number(parts.find(p=>p.type===\"year\").value),m=Number(parts.find(p=>p.type===\"month\").value);const targets=[];for(let i=11;i>=0;i--){const a=new Date(Date.UTC(y,m-1-i,1));for(const src of [\"stock\",\"upbit\",\"bithumb\"])targets.push([src,a.toISOString().slice(0,7)])}for(const [src,mon] of targets){say(\"동기화 \"+(done+miss+1)+\"/\"+targets.length+\" · \"+labels[src]+\" \"+(mon||\"\"));try{const p=await fetchP(src,mon);if(!p){miss++;continue}await write(d,rows(p));if(p.partial)miss++;else done++}catch(e){miss++}}say(\"동기화 완료: \"+done+\"개 조회 저장 · \"+miss+\"개 미연동/미완료\");await show(d)}finally{btn.disabled=false}}\nasync function main(){if(!status&&!document.querySelector(\".tn-archive-payload\"))return;let d;try{d=await db();for(const el of document.querySelectorAll(\".tn-archive-payload\"))await write(d,rows(JSON.parse(el.dataset.payload)));say(\"기기 보관 저장 완료\");if(!status){d.close();return}await show(d);$(\"archive-source\").onchange=()=>show(d).catch(()=>say(\"저장 조회 실패\"));$(\"archive-sync\").onclick=()=>sync(d).catch(()=>say(\"동기화 중 오류\"));$(\"archive-export\").onclick=async()=>{try{const records=await read(d);const blob=new Blob([JSON.stringify({schema:\"trade-note-device-archive-1\",records},null,2)],{type:\"application/json\"});const url=URL.createObjectURL(blob),a=document.createElement(\"a\");a.href=url;a.download=\"TRADE_NOTE_backup_\"+new Date().toISOString().slice(0,10)+\".json\";a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);say(\"백업 파일 저장을 시작했습니다. 파일 앱에서 확인하세요.\")}catch(e){say(\"백업 실패\")}};$(\"archive-import\").onchange=async e=>{try{const f=e.target.files[0];if(!f)return;if(f.size>50*1024*1024)throw Error(\"size\");const b=JSON.parse(await f.text());if(b.schema!==\"trade-note-device-archive-1\"||!Array.isArray(b.records)||b.records.length>100000||!b.records.every(valid))throw Error(\"format\");if(!confirm(\"백업의 거래정보를 이 기기에 병합할까요?\"))return;await write(d,b.records.flatMap(rows));await show(d);say(\"백업 병합 완료\")}catch(e){say(\"백업 복원 실패: 파일 형식을 확인하세요.\")}finally{e.target.value=\"\"}}}catch(e){say(\"이 기기의 저장소에 접근하지 못했습니다. Safari 설정을 확인하세요.\")}}\nmain();\n})();"
 
 def archive_scope(source):
     # Stable per configured account, not an account number or an API credential.
@@ -881,8 +940,8 @@ def archive_payload(source,data):
                     pnl=str(shown["total"]) if shown["total"] is not None else None,
                     pnl_status="verified" if a["verified"] else "unverified",
                     daily=[dict(day=d.isoformat(),pnl=str(v["pnl"])) for d,v in sorted(shown["values"].items())])
-    if data["status"]!="connected" or not data["orders_ok"]: return None
-    return dict(schema=1,source=source,scope=archive_scope(source),stamp=data["stamp"].isoformat(),
+    if data["status"]!="connected" or (not data["orders_ok"] and not data["orders"]): return None
+    return dict(schema=1,source=source,scope=archive_scope(source),stamp=data["stamp"].isoformat(),partial=not data["orders_ok"],
                 orders=[dict(id=r["id"],day=r["created"].date().isoformat(),name=r["market"],side=r["side"],q=str(r["q"]),fee=str(r["fee"]) if r["fee"] is not None else None) for r in data["orders"]])
 
 def archive_html(source,data):
@@ -893,7 +952,15 @@ def archive_html(source,data):
     except Exception: return ''
 
 def archive_page():
-    return shell(account_nav("all")+'<section><h2>내 기기 누적 보관</h2><p class="sub">아이폰의 웹앱 저장소에만 저장합니다. 앱을 열어 조회한 기록만 추가되며 앱을 닫으면 수집하지 않습니다. Safari와 홈 화면 앱의 보관함은 서로 다를 수 있습니다.</p><div id="archive-status" role="status">저장소 확인 중</div><div class="actions"><button id="archive-sync" type="button">초기 / 전체 동기화</button><button id="archive-export" type="button" class="btn light">백업 파일 저장</button></div><p class="sub">최초 동기화는 주식 최근 12개월과 연결된 코인 최근 조회분을 순차 수집합니다. 코인은 최근 30일 중 조회된 주문 최대 100건이며 전체 이력을 보장하지 않습니다. 백업 파일에는 실제 거래정보가 있으므로 안전한 파일 위치에 보관하세요.</p><label>백업 복원<input id="archive-import" type="file" accept=".json,application/json"></label></section><section><h2>저장된 기록</h2><label>계좌<select id="archive-source"><option value="all">전체</option><option value="stock">미니스탁</option><option value="upbit">업비트</option><option value="bithumb">빗썸</option></select></label><div id="archive-list"></div></section><p class="warn">웹사이트 데이터 삭제, 앱 제거 또는 기기 교체 시 기록이 유실될 수 있습니다. 파일 백업을 정기적으로 저장하세요.</p>')
+    return shell(account_nav("all")+'<section><h2>내 기기 누적 보관</h2><p class="sub">아이폰의 웹앱 저장소에만 저장합니다. 앱을 열어 조회한 기록만 추가되며 앱을 닫으면 수집하지 않습니다. Safari와 홈 화면 앱의 보관함은 서로 다를 수 있습니다.</p><div id="archive-status" role="status">저장소 확인 중</div><div class="actions"><button id="archive-sync" type="button">초기 / 전체 동기화</button><button id="archive-export" type="button" class="btn light">백업 파일 저장</button></div><p class="sub">최초 동기화는 연결된 계좌별 최근 12개월을 월 단위로 순차 조회합니다. 코인 주문은 거래소 제공 범위 및 요청 한도에 따라 일부만 조회될 수 있습니다. 백업 파일에는 실제 거래정보가 있으므로 안전한 파일 위치에 보관하세요.</p><label>백업 복원<input id="archive-import" type="file" accept=".json,application/json"></label></section><section><h2>저장된 기록</h2><label>계좌<select id="archive-source"><option value="all">전체</option><option value="stock">미니스탁</option><option value="upbit">업비트</option><option value="bithumb">빗썸</option></select></label><div id="archive-list"></div></section><p class="warn">웹사이트 데이터 삭제, 앱 제거 또는 기기 교체 시 기록이 유실될 수 있습니다. 파일 백업을 정기적으로 저장하세요.</p>')
+
+MONTHLY_JS = "(()=>{\n\"use strict\";\nconst $=id=>document.getElementById(id);\nconst form=$(\"monthly-form\");if(!form)return;\nconst key=\"trade-note-monthly-v1\";\nconst money=n=>new Intl.NumberFormat(\"ko-KR\",{maximumFractionDigits:0}).format(n)+\"원\";\nconst rate=n=>n===null?\"산출 불가\":(n>=0?\"+\":\"\")+n.toFixed(2)+\"%\";\nconst day=s=>{if(!/^\\d{4}-\\d{2}-\\d{2}$/.test(s))throw Error(\"날짜를 확인하세요.\");const d=new Date(s+\"T00:00:00Z\");if(!Number.isFinite(+d)||d.toISOString().slice(0,10)!==s)throw Error(\"날짜를 확인하세요.\");return +d/86400000};\nconst now=new Intl.DateTimeFormat(\"sv-SE\",{timeZone:\"Asia/Seoul\",year:\"numeric\",month:\"2-digit\",day:\"2-digit\"}).format(new Date());\nlet records={};try{records=JSON.parse(localStorage.getItem(key)||\"{}\")||{}}catch(e){}\nfunction selected(){return $(\"mp-source\").value+\":\"+$(\"mp-month\").value}\nfunction load(){const r=records[selected()];$(\"mp-start\").value=r?.start??\"\";$(\"mp-end\").value=r?.end??\"\";$(\"mp-flows\").value=r?.flows??\"\";$(\"mp-result\").textContent=r?\"저장된 입력값 · \"+money(r.pnl)+\" / \"+rate(r.returnRate):\"\";history()}\nfunction history(){const el=$(\"mp-history\");el.replaceChildren();for(const op of $(\"mp-month\").options){const r=records[$(\"mp-source\").value+\":\"+op.value];const p=document.createElement(\"p\");p.className=\"line\";p.textContent=op.value+\" · \"+(r?money(r.pnl)+\" / \"+rate(r.returnRate)+\" (직접 입력, \"+r.endDate+\" 기준)\":\"미확인\");el.append(p)}}\nform.addEventListener(\"submit\",ev=>{ev.preventDefault();try{const month=$(\"mp-month\").value,startText=month+\"-01\",startDay=day(startText),next=new Date((startDay+32)*86400000);next.setUTCDate(1);const nextDay=+next/86400000;const endDay=month===now.slice(0,7)?Math.min(nextDay,day(now)+1):nextDay;const duration=endDay-startDay;if(duration<=0)throw Error(\"기간을 확인하세요.\");const start=Number($(\"mp-start\").value),end=Number($(\"mp-end\").value),flows=$(\"mp-flows\").value.trim();if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<0)throw Error(\"자산금액을 확인하세요.\");let net=0,weighted=0;for(const line of flows.split(/\\n/).filter(x=>x.trim())){const parts=line.split(\",\");if(parts.length!==2||!parts[1].trim())throw Error(\"입출금은 날짜,금액 형식입니다.\");const d=day(parts[0].trim()),v=Number(parts[1].trim());if(!Number.isFinite(v)||d<startDay||d>=endDay)throw Error(\"입출금 날짜와 금액을 확인하세요.\");net+=v;weighted+=v*(endDay-d)/duration}const pnl=end-start-net,base=start+weighted;if(!Number.isFinite(pnl)||!Number.isFinite(base))throw Error(\"금액 범위를 확인하세요.\");const returnRate=base>0?100*pnl/base:null;const r={start,end,flows,pnl,returnRate,endDate:new Date((endDay-1)*86400000).toISOString().slice(0,10)};records[selected()]=r;localStorage.setItem(key,JSON.stringify(records));$(\"mp-result\").textContent=\"월별 전체 손익 \"+money(pnl)+\" · 수익률 \"+rate(returnRate);history()}catch(e){$(\"mp-result\").textContent=e.message||\"계산 실패\"}});\n$(\"mp-source\").addEventListener(\"change\",load);$(\"mp-month\").addEventListener(\"change\",load);load();\n})();"
+
+def monthly_page():
+    months=list(reversed(available_months()))
+    options=''.join('<option value="'+m+'">'+m+'</option>' for m in months)
+    body=account_nav("all")+'<section><h2>월별 투자 성과</h2><p class="sub">월초·월말 전체 자산과 외부 입출금으로 계산합니다. 이번 달은 현재까지의 성과입니다. 자동 잔액 이력 및 입출금 수집은 아직 미지원입니다.</p><form id="monthly-form"><label>계좌<select id="mp-source"><option value="all">전체 (세 계좌 합산)</option><option value="stock">미니스탁</option><option value="upbit">업비트</option><option value="bithumb">빗썸</option></select></label><label>월<select id="mp-month">'+options+'</select></label><label>기간 시작 전체 자산 (원, 현금 포함)<input required type="number" min="0" step="any" id="mp-start"></label><label>기간 종료 전체 자산 (원, 현금 포함)<input required type="number" min="0" step="any" id="mp-end"></label><label>외부 입출금 (날짜, 금액 / 입금 +, 출금 -)<textarea id="mp-flows" rows="4" placeholder="2026-12-05,500000&#10;2026-12-08,-100000" style="width:100%;font:inherit"></textarea></label><p class="sub">입출금 없음이면 비워 두세요. 계좌 내부 매매는 입출금이 아닙니다. 전체 계좌 합산 시 계좌 간 이체는 제외합니다.</p><button type="submit">계산 및 이 기기에 저장</button></form><div id="mp-result" aria-live="polite"></div></section><section><h2>최근 12개월 기록</h2><div id="mp-history"></div><p class="sub">직접 입력한 값 기반의 추정 수익률이며 시간 가중 입출금 방식(Modified Dietz)을 사용합니다. 입력하지 않은 월은 미확인입니다. 저장은 이 기기 브라우저에만 이루어집니다.</p></section><script src="/monthly.js" defer></script>'
+    return shell(body)
 
 def valid_session(cookie_header):
     try:
@@ -947,6 +1014,8 @@ class Handler(BaseHTTPRequestHandler):
             with SESSION_LOCK:
                 if token: SESSIONS.pop(token,None)
             self.reply(303,cookie="tn_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",location="/");return
+        if path=="/monthly.js":
+            self.reply(200,MONTHLY_JS,mime="application/javascript; charset=utf-8");return
         if path=="/archive.js":
             self.reply(200,ARCHIVE_JS,mime="application/javascript; charset=utf-8");return
         if path=="/archive.json":
@@ -959,7 +1028,10 @@ class Handler(BaseHTTPRequestHandler):
                     month=q.get("month",[None])[0]
                     if month not in available_months(): raise ValueError("month")
                     data=snapshot(month)
-                elif source in EXCHANGES: data=exchange_snapshot(source)
+                elif source in EXCHANGES:
+                    month=q.get("month",[available_months()[-1]])[0]
+                    if month not in available_months(): raise ValueError("month")
+                    data=exchange_snapshot(source,month=month)
                 else: raise ValueError("source")
                 p=archive_payload(source,data)
                 self.reply(200,json.dumps(dict(payload=p),ensure_ascii=False),mime="application/json; charset=utf-8")
@@ -987,10 +1059,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             query=parse_qs(urlsplit(self.path).query)
             view=query.get("view",["calendar"])[0]
+            if view=="monthly":
+                self.reply(200,monthly_page());return
             if view=="archive":
                 self.reply(200,archive_page());return
             if view=="accounts":
-                self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token)));return
+                self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token),month=query.get("month",[None])[0]));return
             requested=None if view=="holdings" else query.get("month",[None])[0]
             self.reply(200,render(snapshot(requested),query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],csrf=refresh_csrf(token)))
         except Exception:
@@ -1025,7 +1099,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(403,shell('<section><h2>화면을 다시 열어 주세요</h2><p>이전 화면의 보안 인증이 만료되었습니다.</p><a class="btn" href="/app">TRADE NOTE 다시 열기</a></section>'));return
             try:
                 if query.get("view",["calendar"])[0]=="accounts":
-                    self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token),True));return
+                    self.reply(200,render_accounts(query.get("source",["all"])[0],refresh_csrf(token),True,query.get("month",[None])[0]));return
                 data,status=refresh_snapshot(None if query.get("view",["calendar"])[0]=="holdings" else query.get("month",[None])[0])
                 self.reply(200,render(data,query.get("month",[None])[0],query.get("day",[None])[0],query.get("view",["calendar"])[0],status,csrf=refresh_csrf(token)))
             except Exception:
