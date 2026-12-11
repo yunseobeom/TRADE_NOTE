@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.17"
+VERSION = "0.8.18"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -1071,7 +1071,23 @@ def estimate_short_orders(rows,month):
         n=r["q"]
         possible=[b for b in candidates if b["q"]>0 and n>0 and abs(n-b["q"])<=b["q"]*SHORT_TOLERANCE and b["created"]<now]
         if len(possible)!=1 or not market.startswith("KRW-") or any(b["created"]==now for b in candidates):
-            review[r["id"]]="복수 매수 후보" if len(possible)>1 else "원화 거래 아님" if not market.startswith("KRW-") else "수량·거래 순서 확인 필요"
+            if not market.startswith("KRW-"):
+                reason="원화 거래 아님"
+            elif any(b["created"]==now for b in candidates):
+                reason="동일 주문 시각 · 거래 순서 불명확"
+            elif len(possible)>1:
+                reason="복수 매수 후보 "+str(len(possible))+"건 · 자동 확정 보류"
+            elif not candidates:
+                reason="최근 30일 내 연결 가능한 동일 코인 매수 없음"
+                if any(b["side"]=="bid" and b["market"]!=market and b["created"].astimezone(KST).date()==now.astimezone(KST).date() for b in rows):
+                    reason+=" · 같은 날 다른 코인 매수는 제외"
+            elif n<=0 or not any(b["q"]>0 for b in candidates):
+                reason="체결수량 미확인"
+            else:
+                nearest=min((b for b in candidates if b["q"]>0),key=lambda b:abs(n-b["q"])/b["q"])
+                diff=abs(n-nearest["q"])*100/nearest["q"]
+                reason="수량 오차 "+format(diff,".4f")+"% · 허용 ±1% 초과 · 매수 "+qty(nearest["q"])+" / 매도 "+qty(n)
+            review[r["id"]]=reason
         else:
             b=possible[0]
             valid=all(x.get("amount") is not None and x["amount"]>0 and x.get("fee") is not None and x["fee"]>=0 for x in (b,r))
@@ -1126,11 +1142,15 @@ def short_estimate(source,a,month):
 def coin_strategy_tabs(source,month,selected,mode):
     return '<nav class="tabs" aria-label="투자 유형">'+''.join('<a class="'+('active' if mode==key else '')+'" href="'+e("/app?"+urlencode(dict(view="accounts",source=source,month=month,coin_view=key,**({"day":selected} if selected else {}))))+'"'+(' aria-current="page"' if mode==key else '')+'>'+label+'</a>' for key,label in (("calendar","전체투자"),("long","장기투자"),("short","단기투자")))+'</nav>'
 
-def render_long_review(a):
-    body='<section class="hero"><small>장기투자 · 분리 확인 필요</small><div class="amount">—</div><small>장기 보유 기준수량 및 원가 미설정</small></section><section><h2>현재 계좌 보유 종목 (전체)</h2><p class="sub">아래는 장기·단기 분리 전 실제 보유수량입니다. 장기 보유로 자동 확정하지 않습니다. 기존 손실과 단기 매칭 손익을 합산하거나 차감하지 않습니다.</p>'
+LONG_BASELINE_JS = "(()=>{\"use strict\";const box=document.getElementById(\"long-baseline\");if(!box)return;const key=\"tn-long-baseline-v1:\"+box.dataset.scope, rows=[...box.querySelectorAll(\"[data-coin]\")], msg=document.getElementById(\"long-status\"), date=document.getElementById(\"long-date\");const say=t=>msg.textContent=t;const valid=v=>typeof v===\"string\"&&/^\\d{1,19}(\\.\\d{1,18})?$/.test(v);function units(v){const [a,b=\"\"]=v.split(\".\");return BigInt(a)*10n**18n+BigInt(b.padEnd(18,\"0\"))}function format(v){const neg=v<0n;if(neg)v=-v;const a=v/10n**18n,b=(v%10n**18n).toString().padStart(18,\"0\").replace(/0+$/,\"\");return(neg?\"-\":\"\")+a.toString()+(b?\".\"+b:\"\")}let data={date:\"\",quantities:{}};try{const raw=localStorage.getItem(key);if(raw){const p=JSON.parse(raw);if(p&&typeof p.date===\"string\"&&p.quantities&&typeof p.quantities===\"object\")data=p}}catch(e){say(\"이 기기의 저장 데이터를 읽지 못했습니다.\")}date.value=data.date||\"\";function update(){for(const row of rows){const input=row.querySelector(\"input\"),out=row.querySelector(\"output\"),v=input.value.trim(),current=row.dataset.current;if(!v){out.textContent=\"미설정\";continue}if(!valid(v)||!valid(current)){out.textContent=\"수량 확인 필요\";continue}const diff=units(current)-units(v);out.textContent=diff<0n?\"기준 대비 부족 \"+format(-diff)+\"개\":diff===0n?\"장기 기준수량 유지\":\"기준 초과 \"+format(diff)+\"개 (단기·미분류 후보)\"}}for(const row of rows){const input=row.querySelector(\"input\"),v=data.quantities[row.dataset.coin];if(valid(v))input.value=v;input.addEventListener(\"input\",update);row.querySelector(\"button\").onclick=()=>{input.value=row.dataset.current;update()}}update();document.getElementById(\"long-save\").onclick=()=>{if(!date.value){say(\"기준일을 선택하세요.\");return}if(date.value>box.dataset.today){say(\"미래 날짜는 기준일로 저장할 수 없습니다.\");return}const next=Object.assign(Object.create(null),data.quantities);for(const row of rows){const v=row.querySelector(\"input\").value.trim();if(v&&!valid(v)){say(row.dataset.coin+\" 수량을 확인하세요.\");return}if(v)next[row.dataset.coin]=v;else delete next[row.dataset.coin]}try{localStorage.setItem(key,JSON.stringify({date:date.value,quantities:next}));data={date:date.value,quantities:next};say(\"이 기기에 장기 기준수량을 저장했습니다.\")}catch(e){say(\"저장 실패 · Safari 저장소 설정을 확인하세요.\")}}})();"
+
+def render_long_review(source,a):
+    today=dt.datetime.now(KST).date().isoformat()
+    body='<section class="hero"><small>장기투자 · 기준수량 관리</small><div class="amount">—</div><small>장기 보유 원가·손익은 아직 별도 검증 필요</small></section><section id="long-baseline" data-scope="'+e(source+":"+archive_scope(source))+'" data-today="'+today+'"><h2>장기 보유 기준수량</h2><p class="sub">장기로 유지할 수량을 직접 입력하거나 현재 수량을 복사하세요. 기준 초과분은 단기·미분류 후보일 뿐 자동으로 단기투자로 확정하지 않습니다. 이 설정은 이 기기에만 저장되며 매매 주문이나 기존 손익을 변경하지 않습니다.</p><label>기준일 <input type="date" id="long-date" max="'+today+'"></label>'
     for h in a["holdings"]:
-        body+='<div class="line row"><div><strong>'+e(h["currency"])+'</strong><p class="sub">전체 수량 '+qty(h["q"])+'</p></div><div><strong>'+money(h["value"])+'</strong><p class="sub">전체 보유 중 손익 '+money(h["pnl"],True)+'</p></div></div>'
-    return body+'</section>'
+        body+='<div class="line" data-coin="'+e(h["currency"])+'" data-current="'+e(format(h["q"],"f"))+'"><div class="row"><strong>'+e(h["currency"])+'</strong><span>현재 '+qty(h["q"])+'개</span></div><label>장기 기준수량 <input type="text" inputmode="decimal" maxlength="38" autocomplete="off" placeholder="직접 입력"></label><button type="button" class="btn light compact">현재 수량 복사</button><p class="sub"><output aria-live="polite"></output></p></div>'
+    body+='<button type="button" id="long-save" class="btn">기준수량 저장</button><p class="sub" id="long-status" role="status"></p><p class="sub">보유하지 않는 종목은 현재 목록에 나타나지 않으며 기존 저장값은 유지됩니다. 기준수량은 장기 원가 확정이나 과거 손익 재계산에 사용하지 않습니다. 기기 저장소 삭제 시 설정이 사라질 수 있습니다.</p></section><script src="/long-baseline.js" defer></script>'
+    return body
 
 def coin_scan_button(source,month,estimate,coin_view="calendar"):
     short=estimate.get("strategy")=="short"
@@ -1250,7 +1270,16 @@ def render_coin_calendar(source,a,month,selected=None,today=None,mode="calendar"
                 if sale["buy_left"] or sale["sell_left"]: body+='<p class="warn">미분류 잔량: 매수 '+qty(sale["buy_left"])+' / 매도 '+qty(sale["sell_left"])+' · 장기 보유 원가에 임의 반영하지 않음</p>'
             if sale.get("method")=="reverse_avg": body+='<p class="sub">현재 평균 매수가 역산 · 매도 수수료 반영 · 과거 매수 수수료 미반영 가능</p>'
         if short and r["id"] in est.get("review",{}): body+='<p class="warn">'+e(est["review"][r["id"]])+'</p>'
-    if short: body+='<p class="sub">거래 건수·체결금액은 선택 월 전체 주문 기준. 손익은 자동 매칭분만 포함합니다.</p>'
+    if short:
+        body+='<p class="sub">거래 건수·체결금액은 선택 월 전체 주문 기준. 손익은 자동 매칭분만 포함합니다.</p>'
+        reviews=est.get("review",{})
+        if reviews:
+            body+='<h2>이번 달 확인 필요 내역</h2>'
+            for r in sorted(all_orders,key=lambda r:r["created"]):
+                if r["id"] in reviews:
+                    d=r["created"].astimezone(KST).date()
+                    body+='<div class="line"><a href="'+url(day=d)+'#coin-detail">'+e(d.strftime("%m/%d")+" "+r["market"])+'</a><p class="sub">매도 '+qty(r["q"])+'개 · '+e(reviews[r["id"]])+'</p></div>'
+            body+='<p class="sub">확인 전에는 미매칭 거래를 손익으로 합산하지 않습니다. 일부 매칭된 초과 수량도 별도 표시합니다.</p>'
     return body+'</section>'+monthly_amounts
 
 def coin_tabs(source,month,selected,coin_view):
@@ -1313,7 +1342,7 @@ def render_accounts(source,csrf,force=False,month=None,selected=None,coin_view="
         if coin_view in ("calendar","short","long"): body+=coin_strategy_tabs(source,month,selected,coin_view)
         if a["status"]=="connected":
             if coin_view=="long":
-                return shell(body+render_long_review(a)+"".join(archive_parts))
+                return shell(body+render_long_review(source,a)+"".join(archive_parts))
             if coin_view in ("calendar","short"):
                 return shell(body+render_coin_calendar(source,a,month,selected,mode=coin_view)+'<footer>조회 전용 · 주문 및 출금 기능 없음 · 보유자산은 보유 종목 메뉴에서 확인하세요.</footer>'+"".join(archive_parts))
             if coin_view=="performance":
@@ -1416,7 +1445,11 @@ def test_exchange():
     assert close["sales"]["ss"]["buy_left"]==Decimal("0.02")
     excess=estimate_short_orders([sb,dict(ss,q=Decimal("70.02"))],"2026-04")
     assert excess["sales"]["ss"]["sell_left"]==Decimal("0.02") and excess["missing"]==1
-    assert estimate_short_orders([sb,dict(ss,q=Decimal(50))],"2026-04")["total"] is None
+    mismatch=estimate_short_orders([sb,dict(ss,q=Decimal(50))],"2026-04")
+    assert mismatch["total"] is None and "수량 오차" in mismatch["review"]["ss"]
+    cross=estimate_short_orders([dict(sb,market="KRW-SHIB",created=ss["created"]),ss],"2026-04")
+    assert cross["known"]==0 and "다른 코인" in cross["review"]["ss"]
+    assert "기준수량 저장" in LONG_BASELINE_JS or "장기 기준수량을 저장" in LONG_BASELINE_JS
     assert estimate_short_orders([sb,dict(sb,id="sb2",created=sb["created"]+dt.timedelta(minutes=1)),ss],"2026-04")["known"]==0
     assert estimate_short_orders([sb,ss,dict(ss,id="ss2",created=ss["created"]+dt.timedelta(minutes=1))],"2026-04")["known"]==1
     assert estimate_short_orders([dict(sb,created=sb["created"]-dt.timedelta(days=40)),ss],"2026-04")["known"]==0
@@ -1557,6 +1590,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(303,location="/app");return
         if path=="/navigation.js":
             self.reply(200,NAVIGATION_JS,mime="application/javascript; charset=utf-8");return
+        if path=="/long-baseline.js":
+            self.reply(200,LONG_BASELINE_JS,mime="application/javascript; charset=utf-8");return
         if path=="/coin-scan.js":
             self.reply(200,COIN_SCAN_JS,mime="application/javascript; charset=utf-8");return
         if path=="/coin-history.json":
