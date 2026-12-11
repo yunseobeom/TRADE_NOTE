@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.22"
+VERSION = "0.8.23"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -43,37 +43,11 @@ APP_ICON_SVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 180 180\
 _APP_ICON_PNG = None
 
 def apple_icon_png():
-    # Dependency-free PNG; 2x supersampling. No external images or network calls.
-    global _APP_ICON_PNG
-    if _APP_ICON_PNG is not None: return _APP_ICON_PNG
-    size=180
-    segments=[
-        ((53,39),(125,39),8,(233,242,252)),((125,39),(136,50),8,(233,242,252)),
-        ((136,50),(136,130),8,(233,242,252)),((136,130),(125,141),8,(233,242,252)),
-        ((125,141),(53,141),8,(233,242,252)),((53,141),(44,131),8,(233,242,252)),
-        ((44,131),(44,49),8,(233,242,252)),((44,49),(53,39),8,(233,242,252)),
-        ((64,59),(114,59),6,(168,190,211)),((64,74),(92,74),6,(168,190,211)),
-        ((64,115),(84,95),9,(121,227,186)),((84,95),(102,104),9,(121,227,186)),
-        ((102,104),(123,82),9,(121,227,186)),((110,82),(123,82),7,(121,227,186)),((123,82),(123,95),7,(121,227,186))]
-    def pixel(x,y):
-        t=(x+y)/(2*size)
-        color=tuple(round(a+(b-a)*t) for a,b in zip((33,63,96),(12,33,56)))
-        for (ax,ay),(bx,by),w,rgb in segments:
-            if x<min(ax,bx)-w or x>max(ax,bx)+w or y<min(ay,by)-w or y>max(ay,by)+w: continue
-            dx,dy=bx-ax,by-ay
-            k=max(0,min(1,((x-ax)*dx+(y-ay)*dy)/(dx*dx+dy*dy)))
-            if (x-ax-k*dx)**2+(y-ay-k*dy)**2<=(w/2)**2: color=rgb
-        return color
-    raw=bytearray()
-    for y in range(size):
-        raw.append(0)
-        for x in range(size):
-            samples=[pixel(x+dx,y+dy) for dx in (.25,.75) for dy in (.25,.75)]
-            raw.extend(round(sum(s[i] for s in samples)/4) for i in range(3))
-    def chunk(kind,data):
-        return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data)&0xffffffff)
-    _APP_ICON_PNG=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",size,size,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(bytes(raw),9))+chunk(b"IEND",b"")
-    return _APP_ICON_PNG
+    # Generated icon, prepared as an opaque 180x180 PNG for iOS.
+    raw=base64.b64decode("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",validate=True)
+    if hashlib.sha256(raw).hexdigest()!="c7496507b49f8c44b194bfd5741d9f622647e7f08046aa186fb24371999ef798":
+        raise ValueError("icon integrity")
+    return raw
 
 CSS += """
 :root{--bg:#eef3f8;--ink:#15283e;--sub:#5b7088;--line:#dce5ef;--blue:#285888;--gain:#087d59;--loss:#bc3048}
@@ -100,7 +74,7 @@ def e(value):
     return escape(str(value), quote=True)
 
 def shell(body):
-    return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#eef3f8"><meta name="apple-mobile-web-app-title" content="TRADE NOTE"><link rel="icon" type="image/svg+xml" href="/icon.svg?v=21"><link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=21"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true"><img src="/icon.svg?v=21" alt="" width="44" height="44"></div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main><script src="/navigation.js" defer></script><script src="/archive.js" defer></script></html>'
+    return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#eef3f8"><meta name="apple-mobile-web-app-title" content="TRADE NOTE"><link rel="icon" type="image/png" href="/apple-touch-icon.png?v=23"><link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=23"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true"><img src="/apple-touch-icon.png?v=23" alt="" width="44" height="44"></div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main><script src="/navigation.js" defer></script><script src="/archive.js" defer></script></html>'
 
 def login_page(message=""):
     return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 매도 확정 손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><label style="display:flex;align-items:center;gap:8px;margin:0 0 14px"><input type="checkbox" name="remember" value="1" style="width:auto;margin:0">이 개인 기기에서 7일간 로그인 유지</label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 기본 12시간 · 개인 기기 선택 시 7일 유지 · 공용 기기에서는 선택하지 마세요. Safari 암호 자동완성 사용 가능</small></section>')
@@ -1597,7 +1571,7 @@ def test_exchange():
     assert estimate_short_orders([dict(sb,fee=None),ss],"2026-04")["known"]==0
     assert '단기투자 손익' in render_coin_calendar("upbit",dict(orders=[ss],orders_ok=True,estimate=se),"2026-04","2026-04-01",dt.date(2026,12,11),mode="short")
     assert "장기투자" in coin_strategy_tabs("upbit","2026-04",None,"short")
-    assert "/apple-touch-icon.png?v=21" in shell("")
+    assert "/apple-touch-icon.png?v=23" in shell("")
     assert "viewBox" in APP_ICON_SVG and apple_icon_png().startswith(b"\x89PNG\r\n\x1a\n")
     assert struct.unpack(">II",apple_icon_png()[16:24])==(180,180)
     assert "+19,691" in calendar_pnl(Decimal(19691)) and "19,691원" in calendar_pnl(Decimal(19691))
