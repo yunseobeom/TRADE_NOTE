@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.14"
+VERSION = "0.8.15"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -706,7 +706,7 @@ def normalize_coin_balances(rows,prices,origins=None):
             if row.get("unit_currency")!="KRW" or avg is None or avg<=0: avg=None
             value=q*current if current is not None else None
             pnl=q*(current-avg) if current is not None and avg is not None else None
-            holdings.append(dict(currency=currency,q=q,current=current,avg=avg,value=value,pnl=pnl,cost=q*avg if avg is not None else None,rate=(current-avg)*100/avg if current is not None and avg is not None else None,price_source=origins.get(currency,"KRW") if current is not None else None))
+            holdings.append(dict(currency=currency,q=q,current=current,avg=avg,avg_modified=str(row.get("avg_buy_price_modified","")).lower()=="true",value=value,pnl=pnl,cost=q*avg if avg is not None else None,rate=(current-avg)*100/avg if current is not None and avg is not None else None,price_source=origins.get(currency,"KRW") if current is not None else None))
         except (KeyError,ValueError,TypeError,InvalidOperation):
             complete=False;cash_complete=False
     value=sum((h["value"] for h in holdings),Decimal(0)) if complete and all(h["value"] is not None for h in holdings) else None
@@ -930,6 +930,30 @@ def prepare_coin_history(source,month):
         COIN_HISTORY[(source,month)]=(dict(a,orders=orders),time.monotonic())
     return bool(a["orders_ok"] and a["complete"])
 
+def reverse_coin_basis(rs,holding):
+    # Approximation using the exchange-reported current average entry price.
+    # Average cost assumed unchanged by sales, excluding historical buy fees.
+    # Transfers/rewards/edited averages or fill ordering can invalidate estimates.
+    if not holding or holding.get("avg_modified"): return {}
+    q=holding.get("q",Decimal(0));avg=holding.get("avg")
+    if q<=0 or avg is None or avg<=0: return {}
+    cost=q*avg
+    result={}
+    for r in reversed(rs):
+        n=r["q"];amount=r.get("amount");fee=r.get("fee")
+        if n<=0: break
+        if r["side"]=="ask":
+            if q<=0 or cost<=0: break
+            basis=cost*n/q
+            if amount is not None and amount>0 and fee is not None and fee>=0:
+                pnl=amount-fee-basis
+                result[r["id"]]=dict(pnl=pnl,basis=basis,rate=pnl*100/basis,method="reverse_avg")
+            q+=n;cost+=basis
+        else:
+            if amount is None or amount<=0 or n>=q or amount>=cost: break
+            q-=n;cost-=amount
+    return result
+
 def estimate_coin_history(history,month):
     # Conditional order-date moving-average estimate, NOT exchange-confirmed P&L.
     # Anchor inventory backwards to current balances. Transfers, staking and
@@ -940,7 +964,8 @@ def estimate_coin_history(history,month):
     if not months or month not in history or not all(a.get("orders_ok") for a in history.values()): return empty
     last=history[months[-1]]
     if not last.get("complete"): return empty
-    balances={h["currency"]:h["q"] for h in last["holdings"]}
+    holdings={h["currency"]:h for h in last["holdings"]}
+    balances={coin:h["q"] for coin,h in holdings.items()}
     rows=[r for m in months for r in history[m]["orders"]]
     if len({r["id"] for r in rows})!=len(rows): return empty
     bad=set(); markets={}
@@ -957,6 +982,7 @@ def estimate_coin_history(history,month):
         opening=balances.get(coin,Decimal(0))-sum((r["q"] if r["side"]=="bid" else -r["q"] for r in rs),Decimal(0))
         if opening<0: continue
         q=opening; cost=Decimal(0) if q==0 else None; local={}
+        valid_path=True
         for r in rs:
             n=r["q"]; amount=r.get("amount"); fee=r.get("fee")
             valid=amount is not None and amount>0 and fee is not None and fee>=0
@@ -964,17 +990,21 @@ def estimate_coin_history(history,month):
                 q+=n
                 cost=cost+amount+fee if cost is not None and valid else None
             else:
-                if n>q: break
+                if n>q:
+                    valid_path=False;break
                 if cost is not None and valid:
                     basis=cost*n/q
                     pnl=amount-fee-basis
-                    local[r["id"]]=dict(pnl=pnl,basis=basis,rate=pnl*100/basis if basis>0 else None)
+                    local[r["id"]]=dict(pnl=pnl,basis=basis,rate=pnl*100/basis if basis>0 else None,method="forward_avg")
                     cost-=basis
                 else: cost=None
                 q-=n
                 if q==0: cost=Decimal(0)
         else:
-            if q==balances.get(coin,Decimal(0)): sales.update(local)
+            if valid_path and q==balances.get(coin,Decimal(0)):
+                inferred=reverse_coin_basis(rs,holdings.get(coin))
+                inferred.update(local) # prefer observed purchase history
+                sales.update(inferred)
     days={}
     for r in target:
         day=r["created"].astimezone(KST).date()
@@ -990,7 +1020,7 @@ def estimate_coin_history(history,month):
     missing=len(target)-known
     total=sum((d["total"] for d in days.values() if d["known"]),Decimal(0)) if known or not target else None
     basis=sum((d["basis"] for d in days.values()),Decimal(0))
-    return dict(total=total,rate=total*100/basis if total is not None and not missing and basis>0 else None,days=days,sales={r["id"]:sales[r["id"]] for r in target if r["id"] in sales},known=known,missing=missing,ready=True)
+    return dict(total=total,rate=total*100/basis if total is not None and not missing and basis>0 else None,days=days,sales={r["id"]:sales[r["id"]] for r in target if r["id"] in sales},known=known,missing=missing,ready=True,reverse_count=sum(sales.get(r["id"],{}).get("method")=="reverse_avg" for r in target))
 
 def coin_estimate(source,a,month):
     months=available_months()
@@ -1020,10 +1050,11 @@ def coin_scan_button(source,month,estimate,coin_view="calendar"):
     note="최근 12개월 주문과 현재 수량을 대조합니다. 입출금·보상·실제 체결 시각은 미검증이므로 손익은 조건부 추정치입니다."
     note+=" · 계산 "+str(estimate["known"])+"건 / 원가 미확인 "+str(estimate["missing"])+"건"
     if estimate.get("coverage_months") is not None: note+=" · 연속 조회 "+str(estimate["coverage_months"])+"개월"
+    if estimate.get("reverse_count"): note+=" · 현재 평균 매수가 역산 "+str(estimate["reverse_count"])+"건 (과거 매수 수수료 미반영 가능)"
     auto=not estimate["ready"] or estimate.get("scan_needed",False)
     return '<section><div class="row"><h2>손익 계산</h2><button class="btn light compact" type="button" id="coin-scan" data-source="'+e(source)+'" data-month="'+e(month)+'" data-view="'+e(coin_view)+'" data-auto="'+("1" if auto else "0")+'" data-months="'+e(json.dumps(available_months()))+'">12개월 원가 조회</button></div><p class="sub">'+e(note)+'</p><p id="coin-scan-status" role="status" class="sub"></p></section><script src="/coin-scan.js" defer></script>'
 
-COIN_SCAN_JS = """(()=>{const b=document.getElementById("coin-scan");if(!b)return;const s=document.getElementById("coin-scan-status"),top=document.getElementById("coin-progress"),key="tn-coin-scan-v14:"+b.dataset.source;let running=false;function say(t){s.textContent=t;if(top)top.textContent=t}async function scan(){if(running)return;running=true;b.disabled=true;let done=0,failed=0;try{try{sessionStorage.setItem(key,String(Date.now()))}catch(e){}const months=JSON.parse(b.dataset.months).reverse();for(const month of months){say("손익 원가 조회 "+(done+failed+1)+"/"+months.length+" · "+month);let ok=false;for(let attempt=0;attempt<2&&!ok;attempt++){try{const r=await fetch("/coin-history.json?"+new URLSearchParams({source:b.dataset.source,month}),{credentials:"same-origin",cache:"no-store"});if(r.status===401){say("로그인 만료 · 다시 로그인해 주세요");return}ok=r.ok&&!!(await r.json()).ok}catch(e){}if(!ok&&attempt===0)await new Promise(r=>setTimeout(r,700))}if(ok)done++;else failed++}say("조회 "+done+"개월 · 미완료 "+failed+"개월");if(done){location.replace("/app?"+new URLSearchParams({view:"accounts",source:b.dataset.source,month:b.dataset.month,coin_view:b.dataset.view,scan:"done"}))}}finally{running=false;b.disabled=false}}b.onclick=scan;if(b.dataset.auto==="1"&&!new URLSearchParams(location.search).has("scan")){let auto=true;try{auto=Date.now()-Number(sessionStorage.getItem(key)||0)>120000}catch(e){}if(auto)scan()}})();"""
+COIN_SCAN_JS = """(()=>{const b=document.getElementById("coin-scan");if(!b)return;const s=document.getElementById("coin-scan-status"),top=document.getElementById("coin-progress"),key="tn-coin-scan-v15:"+b.dataset.source;let running=false;function say(t){s.textContent=t;if(top)top.textContent=t}async function scan(){if(running)return;running=true;b.disabled=true;let done=0,failed=0;try{try{sessionStorage.setItem(key,String(Date.now()))}catch(e){}const months=JSON.parse(b.dataset.months).reverse();for(const month of months){say("손익 원가 조회 "+(done+failed+1)+"/"+months.length+" · "+month);let ok=false;for(let attempt=0;attempt<2&&!ok;attempt++){try{const r=await fetch("/coin-history.json?"+new URLSearchParams({source:b.dataset.source,month}),{credentials:"same-origin",cache:"no-store"});if(r.status===401){say("로그인 만료 · 다시 로그인해 주세요");return}ok=r.ok&&!!(await r.json()).ok}catch(e){}if(!ok&&attempt===0)await new Promise(r=>setTimeout(r,700))}if(ok)done++;else failed++}say("조회 "+done+"개월 · 미완료 "+failed+"개월");if(done){location.replace("/app?"+new URLSearchParams({view:"accounts",source:b.dataset.source,month:b.dataset.month,coin_view:b.dataset.view,scan:"done"}))}}finally{running=false;b.disabled=false}}b.onclick=scan;if(b.dataset.auto==="1"&&!new URLSearchParams(location.search).has("scan")){let auto=true;try{auto=Date.now()-Number(sessionStorage.getItem(key)||0)>120000}catch(e){}if(auto)scan()}})();"""
 
 def account_nav(source="stock"):
     links=(("all","전체"),("stock","미니스탁"),("upbit","업비트"),("bithumb","빗썸"))
@@ -1072,6 +1103,7 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
     hero_value=money(hero_pnl,True)
     if hero_pnl is None: hero_note="매도 원가 조회 필요" if not est["ready"] else "원가 미확인 "+str(sells-est["known"])+"건"
     if est["missing"] and est["known"]: hero_note+=" · 일부 매도 제외"
+    if est.get("reverse_count"): hero_note+=" · 현재 평균 매수가 역산 포함"
     body='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · '+e(hero_label)+'</small><div class="amount '+tone(hero_pnl)+'">'+e(hero_value)+'</div><div class="metrics"><div class="metric"><small>매수</small><b>'+str(buys)+("+" if partial else "")+'건</b></div><div class="metric"><small>매도</small><b>'+str(sells)+("+" if partial else "")+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+str(sum(d.get("total") is not None for d in est["days"].values()))+("+" if partial else "")+'일</b></div></div></section>'
     body+='<p id="coin-progress" class="sub" role="status">'+e(hero_note)+'</p>'
     monthly_amounts='<section><h2>월별 거래금액 (원화 거래)</h2><div class="line row"><span>매수 체결금액</span><strong>'+e(coin_amount_label(buy_amount))+'</strong></div><div class="row"><span>매도 체결금액</span><strong>'+e(coin_amount_label(sell_amount))+'</strong></div><p class="sub">매매금액은 손익이 아닙니다. 수수료 제외 · 비원화 거래와 금액 미확인 주문은 합계 제외'+(" · 일부 조회" if partial else "")+'</p></section>'
@@ -1119,6 +1151,7 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
         if r['id'] in est['sales']:
             sale=est['sales'][r['id']]
             body+='<div class="row"><small>매도 손익 (추정)</small><strong class="'+tone(sale['pnl'])+'">'+money(sale['pnl'],True)+' / '+rate(sale['rate'])+'</strong></div>'
+            if sale.get("method")=="reverse_avg": body+='<p class="sub">현재 평균 매수가 역산 · 매도 수수료 반영 · 과거 매수 수수료 미반영 가능</p>'
     return body+'</section>'+monthly_amounts
 
 def coin_tabs(source,month,selected,coin_view):
@@ -1244,6 +1277,12 @@ def test_exchange():
     assert est["total"]==48 and est["known"]==1 and est["missing"]==0 and est["rate"]==Decimal(4800)/101
     hist["2026-03"]["holdings"][0]["q"]=Decimal(2)
     assert estimate_coin_history(hist,"2026-03")["total"] is None
+    hist["2026-03"]["holdings"][0]["avg"]=Decimal(100)
+    inferred=estimate_coin_history(hist,"2026-03")
+    assert inferred["total"]==49 and inferred["reverse_count"]==1 and inferred["sales"]["s"]["method"]=="reverse_avg"
+    hist["2026-03"]["holdings"][0]["avg_modified"]=True
+    assert estimate_coin_history(hist,"2026-03")["total"] is None
+    assert reverse_coin_basis([sell],dict(q=Decimal(0),avg=Decimal(100)))=={}
     hist["2026-03"]["orders_ok"]=False
     assert not estimate_coin_history(hist,"2026-03")["ready"]
     assert 'data-month="2026-03"' in coin_scan_button("upbit","2026-03",est)
