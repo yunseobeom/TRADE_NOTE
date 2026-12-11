@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.10"
+VERSION = "0.8.11"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -40,7 +40,7 @@ def e(value):
     return escape(str(value), quote=True)
 
 def shell(body):
-    return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true">T</div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main><script src="/archive.js" defer></script></html>'
+    return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true">T</div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main><script src="/navigation.js" defer></script><script src="/archive.js" defer></script></html>'
 
 def login_page(message=""):
     return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 매도 확정 손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><label style="display:flex;align-items:center;gap:8px;margin:0 0 14px"><input type="checkbox" name="remember" value="1" style="width:auto;margin:0">이 개인 기기에서 7일간 로그인 유지</label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 기본 12시간 · 개인 기기 선택 시 7일 유지 · 공용 기기에서는 선택하지 마세요. Safari 암호 자동완성 사용 가능</small></section>')
@@ -988,12 +988,12 @@ def coin_estimate(source,a,month):
     estimate["enriched_orders"]=old["orders"]
     return estimate
 
-def coin_scan_button(source,month,estimate):
+def coin_scan_button(source,month,estimate,coin_view="calendar"):
     note="최근 12개월 주문과 현재 수량을 대조합니다. 입출금·보상·실제 체결 시각은 미검증이므로 손익은 조건부 추정치입니다."
     if estimate["ready"]: note+=" · 계산 "+str(estimate["known"])+"건 / 원가 미확인 "+str(estimate["missing"])+"건"
-    return '<section><div class="row"><h2>손익 계산</h2><button class="btn light compact" type="button" id="coin-scan" data-source="'+e(source)+'" data-months="'+e(json.dumps(available_months()))+'">12개월 원가 조회</button></div><p class="sub">'+e(note)+'</p><p id="coin-scan-status" role="status" class="sub"></p></section><script src="/coin-scan.js" defer></script>'
+    return '<section><div class="row"><h2>손익 계산</h2><button class="btn light compact" type="button" id="coin-scan" data-source="'+e(source)+'" data-month="'+e(month)+'" data-view="'+e(coin_view)+'" data-months="'+e(json.dumps(available_months()))+'">12개월 원가 조회</button></div><p class="sub">'+e(note)+'</p><p id="coin-scan-status" role="status" class="sub"></p></section><script src="/coin-scan.js" defer></script>'
 
-COIN_SCAN_JS = """(()=>{const b=document.getElementById("coin-scan");if(!b)return;const s=document.getElementById("coin-scan-status");b.onclick=async()=>{b.disabled=true;let done=0,failed=0;try{const months=JSON.parse(b.dataset.months);for(const month of months){s.textContent=month+" 조회 중 ("+(done+failed+1)+"/"+months.length+")";try{const r=await fetch("/coin-history.json?"+new URLSearchParams({source:b.dataset.source,month}),{credentials:"same-origin",cache:"no-store"});if(!r.ok||!(await r.json()).ok)failed++;else done++}catch(e){failed++}}s.textContent="조회 "+done+"개월 · 미완료 "+failed+"개월";if(!failed){const u=new URL(location.href);u.hash="";location.replace(u.href)}}finally{b.disabled=false}}})();"""
+COIN_SCAN_JS = """(()=>{const b=document.getElementById("coin-scan");if(!b)return;const s=document.getElementById("coin-scan-status");b.onclick=async()=>{b.disabled=true;let done=0,failed=0;try{const months=JSON.parse(b.dataset.months);for(const month of months){s.textContent=month+" 조회 중 ("+(done+failed+1)+"/"+months.length+")";try{const r=await fetch("/coin-history.json?"+new URLSearchParams({source:b.dataset.source,month}),{credentials:"same-origin",cache:"no-store"});if(!r.ok||!(await r.json()).ok)failed++;else done++}catch(e){failed++}}s.textContent="조회 "+done+"개월 · 미완료 "+failed+"개월";if(!failed){location.replace("/app?"+new URLSearchParams({view:"accounts",source:b.dataset.source,month:b.dataset.month,coin_view:b.dataset.view}))}}finally{b.disabled=false}}})();"""
 
 def account_nav(source="stock"):
     links=(("all","전체"),("stock","미니스탁"),("upbit","업비트"),("bithumb","빗썸"))
@@ -1098,7 +1098,7 @@ def coin_performance(source,a,month):
         body+='<div class="line row"><span>'+label+' 건수</span><strong>'+str(n)+("+" if not a.get("orders_ok") else "")+'건</strong></div><div class="line row"><span>'+label+' 체결금액 (원화)</span><strong>'+e(coin_amount_label(coin_amount_summary(orders,side)))+'</strong></div>'
     body+='<p class="sub">체결금액은 손익이 아닙니다. 수수료 제외 · 비원화 및 금액 미확인 주문 제외.</p>'
     if not a.get("orders_ok"): body+='<p class="warn">일부 거래 조회 미완료</p>'
-    return body+'</section><section><h2>월간 누적 손익 / 수익률</h2><p class="sub">매도 원가 대비 수익률 '+rate(est["rate"])+' · 전체 계좌 투자 수익률과 다릅니다. 원가 미확인 '+str(est["missing"])+'건</p><a href="/app?view=monthly">월별 투자 성과</a></section>'+coin_scan_button(source,month,est)
+    return body+'</section><section><h2>월간 누적 손익 / 수익률</h2><p class="sub">매도 원가 대비 수익률 '+rate(est["rate"])+' · 전체 계좌 투자 수익률과 다릅니다. 원가 미확인 '+str(est["missing"])+'건</p><a href="/app?view=monthly">월별 투자 성과</a></section>'+coin_scan_button(source,month,est,"performance")
 
 def render_accounts(source,csrf,force=False,month=None,selected=None,coin_view="calendar"):
     month=resolve_month(month)
@@ -1209,6 +1209,9 @@ def test_exchange():
     assert estimate_coin_history(hist,"2026-03")["total"] is None
     hist["2026-03"]["orders_ok"]=False
     assert not estimate_coin_history(hist,"2026-03")["ready"]
+    assert 'data-month="2026-03"' in coin_scan_button("upbit","2026-03",est)
+    assert 'data-view="performance"' in coin_scan_button("upbit","2026-03",est,"performance")
+    assert 'location.replace("/app?"' in COIN_SCAN_JS
     print("TRADE_NOTE_EXCHANGE_SELFTEST OK "+VERSION,flush=True)
 
 ARCHIVE_JS = "(()=>{\n\"use strict\";\nconst $=id=>document.getElementById(id);\nconst status=$(\"archive-status\");\nconst labels={stock:\"미니스탁\",upbit:\"업비트\",bithumb:\"빗썸\"};\nfunction say(t){if(status)status.textContent=t;else if(document.querySelector(\".tn-archive-payload\")){let el=$(\"tn-save-status\");if(!el){el=document.createElement(\"p\");el.id=\"tn-save-status\";el.className=\"sub\";document.querySelector(\"main\").append(el)}el.textContent=t}}\nfunction db(){return new Promise((resolve,reject)=>{const r=indexedDB.open(\"trade-note-archive-v1\",1);r.onupgradeneeded=()=>r.result.createObjectStore(\"records\",{keyPath:\"key\"});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction read(d){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readonly\"),r=tx.objectStore(\"records\").getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction valid(p){return p&&p.schema===1&&Object.hasOwn(labels,p.source)&&/^[a-f0-9]{64}$/.test(p.scope)&&Number.isFinite(Date.parse(p.stamp))&&Array.isArray(p.orders)&&p.orders.length<=100000&&p.orders.every(o=>o&&typeof o.name===\"string\"&&typeof o.q===\"string\"&&/^\\d{4}-\\d{2}-\\d{2}$/.test(o.day)&&typeof o.side===\"string\")&&(p.source===\"stock\"?/^\\d{4}-\\d{2}$/.test(p.month)&&Array.isArray(p.daily)&&p.orders.every(o=>o.day.startsWith(p.month)):p.orders.every(o=>/^[a-f0-9]{64}$/.test(o.id)))}\nfunction rows(p){if(!valid(p))throw Error(\"invalid\");const base=p.source+\":\"+p.scope+\":\";\nif(p.source===\"stock\")return [{...p,key:base+p.month}];\nreturn p.orders.map(o=>({schema:1,source:p.source,scope:p.scope,stamp:p.stamp,orders:[o],key:base+o.id}))}\nfunction write(d,rs){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readwrite\"),store=tx.objectStore(\"records\");tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);for(const r of rs){const req=store.get(r.key);req.onsuccess=()=>{const old=req.result;if(!old||Date.parse(r.stamp)>=Date.parse(old.stamp)){if(old&&r.source===\"stock\"&&old.pnl_status===\"verified\"&&r.pnl_status!==\"verified\"){if(old.end===r.end){r.pnl=old.pnl;r.pnl_status=old.pnl_status;r.daily=old.daily}else{r.previous_verified=old.previous_verified||{end:old.end,pnl:old.pnl,daily:old.daily}}}store.put(r)}}}})}\nfunction text(tag,t,parent){const n=document.createElement(tag);n.textContent=t;parent.append(n);return n}\nasync function show(d){if(!$(\"archive-list\"))return;const el=$(\"archive-list\");el.replaceChildren();let all=await read(d), filter=$(\"archive-source\").value;let rs=all.filter(r=>filter===\"all\"||r.source===filter);text(\"p\",\"저장된 매매/주문 \"+rs.reduce((n,r)=>n+r.orders.length,0)+\"건 · 주식 월별 기록 \"+rs.filter(r=>r.source===\"stock\").length+\"개월\",el);\nconst groups=new Map();for(const r of rs){const month=r.source===\"stock\"?r.month:r.orders[0]?.day.slice(0,7);if(!month)continue;const k=r.source+\" \"+month+\" \"+r.scope;let g=groups.get(k);if(!g){g={source:r.source,month,orders:[],pnl:null,verified:false};groups.set(k,g)}g.orders.push(...r.orders);if(r.source===\"stock\"){g.pnl=r.pnl;g.verified=r.pnl_status===\"verified\"}}\nfor(const g of [...groups.values()].sort((a,b)=>b.month.localeCompare(a.month)||a.source.localeCompare(b.source))){const det=document.createElement(\"details\");det.className=\"line\";el.append(det);text(\"summary\",labels[g.source]+\" · \"+g.month+\" · \"+g.orders.length+\"건\"+(g.pnl!==null?\" · \"+(g.verified?\"\":\"미검증 \")+g.pnl+\"원\":\"\"),det);for(const o of g.orders.sort((a,b)=>b.day.localeCompare(a.day))){text(\"p\",o.day+\" · \"+o.name+\" · \"+([\"02\",\"bid\"].includes(o.side)?\"매수\":\"매도\")+\" \"+o.q+(o.p?\" × \"+o.p+\"원\":\"\"),det)}}\n}\nasync function fetchP(source,month){const q=new URLSearchParams({source});if(month)q.set(\"month\",month);const r=await fetch(\"/archive.json?\"+q,{credentials:\"same-origin\",cache:\"no-store\"});if(!r.ok)throw Error(\"조회 실패\");return (await r.json()).payload}\nasync function sync(d){const btn=$(\"archive-sync\");btn.disabled=true;let done=0,miss=0;try{const now=new Date();const parts=new Intl.DateTimeFormat(\"en-CA\",{timeZone:\"Asia/Seoul\",year:\"numeric\",month:\"2-digit\"}).formatToParts(now);const y=Number(parts.find(p=>p.type===\"year\").value),m=Number(parts.find(p=>p.type===\"month\").value);const targets=[];for(let i=11;i>=0;i--){const a=new Date(Date.UTC(y,m-1-i,1));for(const src of [\"stock\",\"upbit\",\"bithumb\"])targets.push([src,a.toISOString().slice(0,7)])}for(const [src,mon] of targets){say(\"동기화 \"+(done+miss+1)+\"/\"+targets.length+\" · \"+labels[src]+\" \"+(mon||\"\"));try{const p=await fetchP(src,mon);if(!p){miss++;continue}await write(d,rows(p));if(p.partial)miss++;else done++}catch(e){miss++}}say(\"동기화 완료: \"+done+\"개 조회 저장 · \"+miss+\"개 미연동/미완료\");await show(d)}finally{btn.disabled=false}}\nasync function main(){if(!status&&!document.querySelector(\".tn-archive-payload\"))return;let d;try{d=await db();for(const el of document.querySelectorAll(\".tn-archive-payload\"))await write(d,rows(JSON.parse(el.dataset.payload)));say(\"기기 보관 저장 완료\");if(!status){d.close();return}await show(d);$(\"archive-source\").onchange=()=>show(d).catch(()=>say(\"저장 조회 실패\"));$(\"archive-sync\").onclick=()=>sync(d).catch(()=>say(\"동기화 중 오류\"));$(\"archive-export\").onclick=async()=>{try{const records=await read(d);const blob=new Blob([JSON.stringify({schema:\"trade-note-device-archive-1\",records},null,2)],{type:\"application/json\"});const url=URL.createObjectURL(blob),a=document.createElement(\"a\");a.href=url;a.download=\"TRADE_NOTE_backup_\"+new Date().toISOString().slice(0,10)+\".json\";a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);say(\"백업 파일 저장을 시작했습니다. 파일 앱에서 확인하세요.\")}catch(e){say(\"백업 실패\")}};$(\"archive-import\").onchange=async e=>{try{const f=e.target.files[0];if(!f)return;if(f.size>50*1024*1024)throw Error(\"size\");const b=JSON.parse(await f.text());if(b.schema!==\"trade-note-device-archive-1\"||!Array.isArray(b.records)||b.records.length>100000||!b.records.every(valid))throw Error(\"format\");if(!confirm(\"백업의 거래정보를 이 기기에 병합할까요?\"))return;await write(d,b.records.flatMap(rows));await show(d);say(\"백업 병합 완료\")}catch(e){say(\"백업 복원 실패: 파일 형식을 확인하세요.\")}finally{e.target.value=\"\"}}}catch(e){say(\"이 기기의 저장소에 접근하지 못했습니다. Safari 설정을 확인하세요.\")}}\nmain();\n})();"
@@ -1312,6 +1315,8 @@ def valid_refresh_csrf(token,value):
 def create_session(remember=False):
     return signed_session(session_key(),REMEMBER_SECONDS if remember else SESSION_SECONDS)
 
+NAVIGATION_JS = """(()=>{if(location.pathname.replace(/\\/$/,"")!=="/refresh")return;const f=document.querySelector('form.refreshform');if(!f)return;const data=new FormData(f),q=new URLSearchParams();for(const k of ["view","source","coin_view","month","day"]){const v=data.get(k);if(v)q.set(k,v)}history.replaceState(null,"","/app?"+q.toString())})();"""
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def reply(self,status,content="",cookie=None,location=None,mime="text/html; charset=utf-8",filename=None):
@@ -1337,6 +1342,10 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/logout":
             revoke_session(token)
             self.reply(303,cookie="tn_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",location="/");return
+        if path=="/refresh":
+            self.reply(303,location="/app");return
+        if path=="/navigation.js":
+            self.reply(200,NAVIGATION_JS,mime="application/javascript; charset=utf-8");return
         if path=="/coin-scan.js":
             self.reply(200,COIN_SCAN_JS,mime="application/javascript; charset=utf-8");return
         if path=="/coin-history.json":
