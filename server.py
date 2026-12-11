@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.27"
+VERSION = "0.8.28"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -348,6 +348,32 @@ def displayed_profit(data):
     total=sum((v["pnl"] for v in values.values()),Decimal(0)) if values or coverage else None
     return dict(values=values,total=total,source="item_sum_unreconciled",coverage=coverage)
 
+def stock_realized_returns(data):
+    # Broker sale-only realized P&L divided by sold quantity times reported purchase unit price.
+    # Do not use daily purchase turnover, which may contain unsold shares.
+    if not (data["ok"]["trades"] and data["ok"]["profits"]):
+        return dict(rate=None,days={})
+    sold={}; reported={}; daily={}; invalid=set()
+    for t in data["trades"]:
+        if t["side"]=="01":
+            k=(t["day"],t["ticker"])
+            sold[k]=sold.get(k,Decimal(0))+t["q"]
+    for p in data["profits"]:
+        d=p["day"];k=(d,p["ticker"])
+        reported[k]=reported.get(k,Decimal(0))+p["q"]
+        q=p["q"];avg=p.get("avg");pnl=p.get("pnl")
+        if q<=0 or avg is None or avg<=0 or pnl is None:
+            invalid.add(d);continue
+        row=daily.setdefault(d,dict(cost=Decimal(0),pnl=Decimal(0)))
+        row["cost"]+=q*avg
+        row["pnl"]+=pnl
+    for k in set(sold)|set(reported):
+        if sold.get(k)!=reported.get(k): invalid.add(k[0])
+    days={d:v["pnl"]*100/v["cost"] for d,v in daily.items() if d not in invalid and v["cost"]>0}
+    cost=sum((v["cost"] for v in daily.values()),Decimal(0))
+    total=sum((v["pnl"] for v in daily.values()),Decimal(0))
+    return dict(rate=total*100/cost if cost>0 and not invalid and sold==reported else None,days=days)
+
 def performance_summary(data):
     """Date/product sale groups, not individual round-trip trades. No inferred cost basis."""
     ok=data["ok"]
@@ -453,6 +479,16 @@ def test_performance():
     assert a["verified"] and a["win_rate"] is None and a["realized_total"]==0
     d["ok"]["daily"]=False
     assert performance_summary(d)["realized_total"] is None
+    fixture=dict(ok=dict(trades=True,profits=True),trades=[dict(day=day,ticker="TEST01",side="01",q=Decimal(2)),dict(day=next_day,ticker="TEST02",side="01",q=Decimal(1))],profits=[dict(day=day,ticker="TEST01",q=Decimal(2),avg=Decimal(500000),pnl=Decimal(100000)),dict(day=next_day,ticker="TEST02",q=Decimal(1),avg=Decimal(500000),pnl=Decimal(-25000))])
+    ret=stock_realized_returns(fixture)
+    assert ret["rate"]==5 and ret["days"][day]==10 and ret["days"][next_day]==-5
+    fixture["trades"].append(dict(day=day,ticker="TEST03",side="02",q=Decimal(9)))
+    assert stock_realized_returns(fixture)["rate"]==5
+    fixture["profits"][0]["avg"]=None
+    assert stock_realized_returns(fixture)["rate"] is None and day not in stock_realized_returns(fixture)["days"]
+    fixture["profits"][0]["avg"]=Decimal(500000)
+    fixture["trades"][0]["q"]=Decimal(3)
+    assert stock_realized_returns(fixture)["rate"] is None
     print("TRADE_NOTE_PERFORMANCE_SELFTEST OK "+VERSION,flush=True)
 
 def diagnostic_report(data):
@@ -526,6 +562,7 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
     shown=displayed_profit(data)
     ds=[v["pnl"] for d,v in shown["values"].items() if in_month(d)]
     month_pnl=shown["total"]
+    realized=stock_realized_returns(data) if view=="calendar" else dict(rate=None,days={})
     pnl_label="조회기간 내 매도 확정 손익" if shown["source"]=="broker_daily" else "종목별 조회 손익 합계" if shown["source"]=="item_sum_unreconciled" else "손익 조회 미완료"
     if shown["source"]=="item_sum_unreconciled" and not shown["coverage"]: pnl_label+=" (부분 자료)"
     buys=sum(t["side"]=="02" for t in ts)
@@ -552,7 +589,8 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
         labels={"trades":"체결","holdings":"보유잔고","profits":"종목별 손익","daily":"일별 손익"}
         body+='<p class="warn">일부 조회가 불완전합니다: '+e(", ".join(labels[k] for k,v in ok.items() if not v))+'. 확인되지 않은 값을 확정 손익으로 표시하지 않습니다.</p>'
     if view=="calendar":
-        body+='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · '+e(pnl_label)+'</small><div class="amount '+tone(month_pnl)+'">'+money(month_pnl,True)+'</div><div class="metrics"><div class="metric"><small>매수</small><b>'+count(buys,ok["trades"])+'건</b></div><div class="metric"><small>매도</small><b>'+count(sells,ok["trades"])+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+count(len(ds),ok["daily"] or shown["coverage"])+'일</b></div></div></section>'
+        body+='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · '+e(pnl_label)+'</small><div class="amount '+tone(month_pnl)+'">'+money(month_pnl,True)+short_return_inline(realized["rate"],monthly=True)+'</div><div class="metrics"><div class="metric"><small>매수</small><b>'+count(buys,ok["trades"])+'건</b></div><div class="metric"><small>매도</small><b>'+count(sells,ok["trades"])+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+count(len(ds),ok["daily"] or shown["coverage"])+'일</b></div></div></section>'
+        body+='<p class="sub">'+("월 목표 +3% · "+("목표 달성" if realized["rate"]>=Decimal(3) else "목표 미달") if realized["rate"] is not None else "매도 완료 및 원가 확인 후 수익률 표시")+' · 수익률은 매도 확정 종목 손익 ÷ 매도수량×매입단가의 합계 (추정 원가) 기준. 위 손익금에는 매수만 한 날의 수수료 등이 포함될 수 있습니다.</p>'
         if shown["source"]=="item_sum_unreconciled":
             body+='<p class="warn">과거 월의 일별 손익 조회가 불완전하여 증권사 종목별 손익을 합산해 표시합니다. 일별 API와 대조하지 못한 값입니다.'+(' 매매내역과 손익 행의 대응도 일부 확인되지 않았습니다.' if not shown["coverage"] else '')+'</p>'
         ix=months.index(month)
@@ -572,9 +610,10 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
                 classes="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==end else "")+(" up" if pnl is not None and pnl>0 else " down" if pnl is not None and pnl<0 else "")
                 body+=('<a class="'+classes+'" href="'+url(day=d)+'"'+(' aria-current="date"' if d==chosen else '')+'>' if active else '<div class="'+classes+'">')+'<span class="'+color+'">'+str(d.day)+'</span>'
                 if pnl is not None: body+=calendar_pnl(pnl)
+                if pnl is not None and d in realized["days"]: body+=short_return_inline(realized["days"][d])
                 if total: body+='<small class="count">'+count(total,ok["trades"])+'건</small>'
                 body+='</a>' if active else '</div>'
-        body+='</div><p class="sub summaryline">단위 원 · 초록 수익 · 빨강 손실 · ≈ 축약 금액 · 날짜를 누르면 정확한 금액 표시</p></section>'
+        body+='</div><p class="sub summaryline">단위 원 · 초록 수익 · 빨강 손실 · ≈ 축약 금액 · 괄호: 매도 확정 거래 수익률 (추정 원가) · 날짜를 누르면 정확한 금액 표시</p></section>'
         day=shown["values"].get(chosen,{})
         p=day.get("pnl")
         body+='<section id="detail"><div class="detailhead"><div class="row"><h2>'+e(chosen.strftime("%m월 %d일"))+' 매매 내역</h2><span class="tag">선택 날짜</span></div><div class="detailpnl '+tone(p)+'">'+money(p,True)+'</div><small>'+("종목별 손익 합산 · 일별 대조 미완료" if shown["source"]=="item_sum_unreconciled" else "일별 매도 확정 손익 · "+rate(day.get("rate")))+'</small></div>'
