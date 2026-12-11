@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.26"
+VERSION = "0.8.27"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -1101,41 +1101,6 @@ def short_months(month,today=None):
     i=choices.index(month)
     return choices[max(0,i-2):i+1]
 
-def short_peak_capital(rows,sales,month):
-    """Peak simultaneous matched principal, not the user's total allocated cash.
-    Only closed round trips assigned to sales in this month enter this estimate.
-    Carry-in positions are included; idle cash and unmatched/open positions are not.
-    """
-    if not sales: return None
-    by_id={r["id"]:r for r in rows}
-    if len(by_id)!=len(rows): return None
-    start=dt.datetime.fromisoformat(month+"-01").replace(tzinfo=KST)
-    events=[]; used=set()
-    for sid,sale in sales.items():
-        sell=by_id.get(sid)
-        ids=sale["buy_id"].split("+")
-        if sell is None or any(i in used or i not in by_id for i in ids) or len(set(ids))!=len(ids): return None
-        buys=[by_id[i] for i in ids]
-        if any(b["side"]!="bid" or b["created"]>=sell["created"] or b.get("amount") is None or b.get("fee") is None for b in buys): return None
-        gross=[b["amount"]+b["fee"] for b in buys]
-        total=sum(gross,Decimal(0))
-        basis=sale["basis"]
-        if total<=0 or basis<=0: return None
-        left=basis
-        for i,b in enumerate(buys):
-            v=left if i==len(buys)-1 else basis*gross[i]/total
-            events.append((b["created"],0,v))
-            left-=v
-        events.append((sell["created"],1,-basis))
-        used.update(ids)
-    running=Decimal(0); peak=Decimal(0)
-    # Buys before sells at a tied timestamp give a conservative peak estimate.
-    for stamp,kind,delta in sorted(events):
-        if stamp>=start: peak=max(peak,running)
-        running+=delta
-        if stamp>=start: peak=max(peak,running)
-    return peak if peak>0 else None
-
 def estimate_short_orders(rows,month):
     # Strategy attribution only: no exchange lot IDs or user intention supplied.
     # A unique near-equal buy since the preceding sale, within 30 days.
@@ -1211,7 +1176,7 @@ def estimate_short_orders(rows,month):
         d["rate"]=d["total"]*100/d["basis"] if d["known"] and d["basis"]>0 else None
     basis=sum((x["basis"] for x in target_sales.values()),Decimal(0))
     total=sum((x["pnl"] for x in target_sales.values()),Decimal(0)) if target_sales or not target else None
-    return dict(total=total,rate=total*100/basis if total is not None and basis>0 else None,days=days,sales=target_sales,known=len(target_sales),missing=sum(d["missing"] for d in days.values()),ready=True,review=target_review,strategy="short",peak_capital=short_peak_capital(rows,target_sales,month))
+    return dict(total=total,rate=total*100/basis if total is not None and basis>0 else None,days=days,sales=target_sales,known=len(target_sales),missing=sum(d["missing"] for d in days.values()),ready=True,review=target_review,strategy="short")
 
 def short_estimate(source,a,month):
     needed=short_months(month)
@@ -1319,24 +1284,26 @@ def combined_metric(accounts,key):
         return sum((a[key] for a in accounts),Decimal(0))
     return None
 
-def short_goal_metrics(est,orders_ok):
-    pnl=est.get("total")
-    capital=est.get("peak_capital")
-    if not orders_ok or not est.get("ready") or pnl is None or capital is None or capital<=0:
-        return dict(capital=None,rate=None,target=None,remain=None,progress=0,complete=False,status="자동 계산 대기")
-    target=capital*Decimal("0.03")
-    reached=pnl>=target
-    complete=est.get("missing")==0
-    status=("목표 도달" if reached else "목표 미달")+" (매칭분 추정)"
-    if not complete: status+=" · 미확인 거래 있음"
-    return dict(capital=capital,rate=pnl*100/capital,target=target,remain=max(Decimal(0),target-pnl),progress=max(Decimal(0),min(Decimal(100),pnl*100/target)),complete=complete,status=status)
+CSS += """
+.hero .return-inline{display:inline-block;font-size:clamp(14px,4vw,20px);letter-spacing:-.4px;margin-left:8px;white-space:nowrap;vertical-align:baseline;font-weight:750}
+.day .return-inline{display:block;font-size:clamp(8px,2.2vw,10px);white-space:nowrap;letter-spacing:-.4px;line-height:1.1;font-weight:700}
+.day:has(.return-inline){min-height:84px}
+@media(max-width:375px){.hero .return-inline{font-size:14px;margin-left:5px}.day .return-inline{font-size:8px}}
+"""
 
-def short_goal_card(month,est,scope,orders_ok):
-    a=short_goal_metrics(est,orders_ok)
-    status=a["status"]
-    if a["capital"] is None:
-        status="매칭된 단기 매도 없음 · 운용자금 산출 불가" if orders_ok and est.get("ready") and not est.get("missing") else "거래 이력 또는 단기 매칭 확인 필요"
-    return '<section id="short-goal"><div class="row"><h2>월 3% 목표</h2><span class="tag">자동 계산 · 추정</span></div><div class="row" style="margin:12px 0 6px"><strong class="amount '+tone(a["rate"])+'">'+rate(a["rate"])+'</strong><strong>목표 +3.00%</strong></div><div role="presentation" style="height:8px;background:#e7edf4;border-radius:8px;overflow:hidden"><div style="height:100%;width:'+format(a["progress"],".2f")+'%;background:#159a79;border-radius:8px"></div></div><p class="sub" role="status">'+e(status)+'</p><div class="line row"><span>단기 투입자금 (자동 추정)</span><strong>'+money(a["capital"])+'</strong></div><div class="line row"><span>목표 수익금</span><strong>'+money(a["target"])+'</strong></div><div class="row" style="margin-top:10px"><span>목표까지 남은 금액</span><strong>'+money(a["remain"])+'</strong></div><p class="sub">선택 월에 매도되어 자동 매칭된 거래의 최대 동시 투입 원가(매수 수수료 포함) 기준입니다. 같은 자금의 반복 사용은 중복 합산하지 않으며 전월 매수분도 포함합니다. 장기 보유분·대기 현금·미매도분·미확인 거래는 제외되어 실제 전체 단기 운용자금 및 계좌 수익률과 다를 수 있습니다. 매칭 결과가 갱신되면 추정치도 변동됩니다. 입력 없이 자동 계산합니다.</p></section>'
+def short_return_inline(value,partial=False,monthly=False):
+    if value is None: return ""
+    label=rate(value)
+    if monthly:
+        label+=(" · 매칭분" if partial else " 달성" if value>0 else " 손실" if value<0 else "")
+    return '<span class="return-inline '+tone(value)+'" aria-label="'+e("실현수익률 "+label)+'">('+e(label)+')</span>'
+
+def short_goal_note(est,partial):
+    value=est.get("rate")
+    if value is None: return "월 목표 +3% · 매도 완료 후 계산"
+    if partial or est.get("missing") or not est.get("ready"):
+        return "월 목표 +3% · 일부 거래 미확인, 최종 판단 보류"
+    return "월 목표 +3% · "+("목표 달성" if value>=Decimal(3) else "목표 미달")
 
 def render_coin_calendar(source,a,month,selected=None,today=None,mode="calendar"):
     today=today or dt.datetime.now(KST).date()
@@ -1374,12 +1341,13 @@ def render_coin_calendar(source,a,month,selected=None,today=None,mode="calendar"
     if not est["ready"] and est.get("coverage_months") is not None: hero_note+=" · "+str(est["coverage_months"])+"/"+str(len(est.get("scan_months",months)))+"개월 조회"
     if short:
         hero_label="단기투자 손익 (자동 매칭 추정"+(" · 확인분" if est["missing"] and est["known"] else "")+")"
-        hero_note=("매칭분 수익률 "+rate(est["rate"])+" · 확인 필요 "+str(est["missing"])+"건") if est["ready"] else "단기 매수·매도 이력 조회 필요"
-    body='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · '+e(hero_label)+'</small><div class="amount '+tone(hero_pnl)+'">'+e(hero_value)+'</div>'+('<div class="hero-rate"><span>매도 원가 대비 수익률</span><strong class="'+tone(est["rate"])+'">'+rate(est["rate"])+'</strong></div>' if est["rate"] is not None else '')+'<div class="metrics"><div class="metric"><small>매수</small><b>'+str(buys)+("+" if partial else "")+'건</b></div><div class="metric"><small>매도</small><b>'+str(sells)+("+" if partial else "")+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+str(sum(d.get("total") is not None for d in est["days"].values()))+("+" if partial else "")+'일</b></div></div></section>'
+        hero_note=short_goal_note(est,partial)
+        if est["missing"]: hero_note+=" · 확인 필요 "+str(est["missing"])+"건"
+        if not est["ready"]: hero_note+=" · 단기 매수·매도 이력 조회 필요"
+    body='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · '+e(hero_label)+'</small><div class="amount '+tone(hero_pnl)+'">'+e(hero_value)+(short_return_inline(est["rate"],partial or bool(est["missing"]) or not est["ready"],True) if short else '')+'</div>'+('<div class="hero-rate"><span>매도 원가 대비 수익률</span><strong class="'+tone(est["rate"])+'">'+rate(est["rate"])+'</strong></div>' if not short and est["rate"] is not None else '')+'<div class="metrics"><div class="metric"><small>매수</small><b>'+str(buys)+("+" if partial else "")+'건</b></div><div class="metric"><small>매도</small><b>'+str(sells)+("+" if partial else "")+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+str(sum(d.get("total") is not None for d in est["days"].values()))+("+" if partial else "")+'일</b></div></div></section>'
     if short:
-        body+='<p class="sub">장기 보유 원가와 무관한 전략 손익 · 자동 매칭 '+str(est["known"])+'건 · 수수료 반영 · 공식 계좌 손익과 다름</p>'
+        body+='<p class="sub">자동 매칭된 매도 손익 합계 ÷ 해당 매수원가 합계 × 100 · 매수·매도 수수료 반영 · 미매도분과 장기 보유 원가 제외 · 자동 매칭 '+str(est["known"])+'건 · 공식 계좌 수익률과 다름</p>'
     body+='<p id="coin-progress" class="sub" role="status">'+e(hero_note)+'</p>'
-    if short and a.get("goal_scope"): body+=short_goal_card(month,est,a["goal_scope"],a.get("orders_ok"))
     monthly_amounts='<section><h2>월별 거래금액 (원화 거래)</h2><div class="line row"><span>매수 체결금액</span><strong>'+e(coin_amount_label(buy_amount))+'</strong></div><div class="row"><span>매도 체결금액</span><strong>'+e(coin_amount_label(sell_amount))+'</strong></div><p class="sub">매매금액은 손익이 아닙니다. 수수료 제외 · 비원화 거래와 금액 미확인 주문은 합계 제외'+(" · 일부 조회" if partial else "")+'</p></section>'
     body+='<section><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><input type="hidden" name="coin_view" value="'+e(mode)+'"><label>최근 12개월</label><select name="month">'+''.join('<option value="'+mon+'"'+(' selected' if mon==month else '')+'>'+mon[:4]+'년 '+str(int(mon[5:]))+'월</option>' for mon in reversed(months))+'</select><button class="btn light compact">이동</button></form><div class="monthnav">'
     body+=('<a class="arrow" aria-label="이전 달" href="'+url(months[ix-1])+'">‹</a>' if ix>0 else '<span class="arrow off">‹</span>')
@@ -1400,11 +1368,13 @@ def render_coin_calendar(source,a,month,selected=None,today=None,mode="calendar"
             fully_known=pnl is not None and not daily.get("missing")
             cls="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==today else "")+(" up" if fully_known and pnl>0 else " down" if fully_known and pnl<0 else "")
             body+=('<a class="'+cls+'" href="'+url(day=d)+'#coin-detail"'+(' aria-current="date"' if d==chosen else '')+'>' if active else '<div class="'+cls+'">')+'<span class="'+color+'">'+str(d.day)+'</span>'
-            if pnl is not None: body+=calendar_pnl(pnl,bool(daily.get("missing")))
+            if pnl is not None:
+                body+=calendar_pnl(pnl,bool(daily.get("missing")))
+                if short and daily.get("rate") is not None: body+=short_return_inline(daily["rate"])
             elif n_sell: body+='<small class="count">'+("확인 필요" if short else "손익 미확인")+'</small>'
             if rs: body+='<small class="count">'+str(len(rs))+("+" if partial else "")+'건</small>'
             body+='</a>' if active else '</div>'
-    body+='</div><p class="sub">단위 원 · 초록 수익 · 빨강 손실 (추정) · ≈ 축약 금액 · 일부 = 미확인 매도 제외 · 날짜 선택 시 정확한 금액</p>'
+    body+='</div><p class="sub">단위 원 · 초록 수익 · 빨강 손실 (추정) · ≈ 축약 금액 · 일부 = 미확인 매도 제외 · 날짜 선택 시 정확한 금액'+(' · 괄호: 매도 원가 대비 실현수익률' if short else '')+'</p>'
     diagnostic=a.get("order_diagnostic",{})
     if partial: body+='<p class="warn">일부 또는 전체 주문 조회 미완료 · 빈 날짜는 거래가 없음을 보장하지 않습니다.</p>'
     elif not grouped: body+='<p class="sub">선택 월에 조회된 체결 주문이 없습니다. 이전 달도 선택할 수 있습니다.</p>'
@@ -1497,7 +1467,7 @@ def render_accounts(source,csrf,force=False,month=None,selected=None,coin_view="
             a=dict(a,estimate=estimate,orders=estimate.get("enriched_orders",a["orders"]))
         if a["status"]=="connected" and coin_view=="short":
             estimate=short_estimate(source,a,month)
-            a=dict(a,estimate=estimate,orders=estimate.get("enriched_orders",a["orders"]),goal_scope=archive_scope(source))
+            a=dict(a,estimate=estimate,orders=estimate.get("enriched_orders",a["orders"]))
         archive_parts.append(archive_html(source,a))
         body+=coin_tabs(source,month,selected,coin_view)
         if coin_view in ("calendar","short","long"): body+=coin_strategy_tabs(source,month,selected,coin_view)
@@ -1632,22 +1602,20 @@ def test_exchange():
     assert "+19,691" in calendar_pnl(Decimal(19691)) and "19,691원" in calendar_pnl(Decimal(19691))
     assert "≈+150만" in calendar_pnl(Decimal(1500000))
     assert "일부" in calendar_pnl(Decimal(1234),True)
-    goal=short_goal_card("2026-04",se,"fixture",True)
-    assert "월 3% 목표" in goal and "1,000,500원" in goal and "30,015원" in goal
-    assert se["peak_capital"]==Decimal(1000500)
-    assert split["peak_capital"]==Decimal(1000500)
-    assert not short_goal_metrics(excess,True)["complete"]
-    assert short_goal_metrics(se,False)["capital"] is None
-    assert short_goal_metrics(dict(total=Decimal(0),ready=True,missing=0),True)["rate"] is None
-    sb2=dict(sb,id="rb",created=ss["created"]+dt.timedelta(days=1))
-    ss2=dict(ss,id="rs",created=ss["created"]+dt.timedelta(days=2))
+    assert "달성" in short_return_inline(Decimal("1.8"),monthly=True)
+    assert "매칭분" in short_return_inline(Decimal("3.2"),True,True)
+    assert short_return_inline(None)==""
+    assert "목표 달성" in short_goal_note(dict(rate=Decimal(3),missing=0,ready=True),False)
+    assert "목표 미달" in short_goal_note(dict(rate=Decimal("2.999"),missing=0,ready=True),False)
+    assert "최종 판단 보류" in short_goal_note(excess,False)
+    assert "매도 완료 후 계산" in short_goal_note(dict(rate=None),False)
+    sb2=dict(sb,id="rb",amount=Decimal(500000),fee=Decimal(0),created=ss["created"]+dt.timedelta(days=1))
+    ss2=dict(ss,id="rs",amount=Decimal(510000),fee=Decimal(0),created=ss["created"]+dt.timedelta(days=2))
     reuse=estimate_short_orders([sb,ss,sb2,ss2],"2026-04")
-    assert reuse["peak_capital"]==Decimal(1000500) and reuse["known"]==2
-    overlap=estimate_short_orders([sb,ss,dict(sb2,market="KRW-BTC",created=sb["created"]+dt.timedelta(minutes=1)),dict(ss2,market="KRW-BTC")],"2026-04")
-    assert overlap["peak_capital"]==Decimal(2001000)
-    assert short_goal_metrics(dict(total=Decimal(30000),peak_capital=Decimal(1000000),ready=True,missing=0),True)["progress"]==100
-    assert short_goal_metrics(dict(total=Decimal(15000),peak_capital=Decimal(1000000),ready=True,missing=0),True)["progress"]==50
-    assert 'id="short-goal"' in render_coin_calendar("upbit",dict(orders=[ss],orders_ok=True,estimate=se,goal_scope="fixture"),"2026-04","2026-04-01",dt.date(2026,12,11),mode="short")
+    assert reuse["known"]==2 and reuse["rate"]==Decimal(508750)*100/Decimal(1500500)
+    short_page=render_coin_calendar("upbit",dict(orders=[ss],orders_ok=True,estimate=se),"2026-04","2026-04-01",dt.date(2026,12,11),mode="short")
+    assert "return-inline" in short_page and "(+49.85% 달성)" in short_page and "(+49.85%)" in short_page
+    assert 'id="short-goal"' not in short_page
     print("TRADE_NOTE_EXCHANGE_SELFTEST OK "+VERSION,flush=True)
 
 ARCHIVE_JS = "(()=>{\n\"use strict\";\nconst $=id=>document.getElementById(id);\nconst status=$(\"archive-status\");\nconst labels={stock:\"미니스탁\",upbit:\"업비트\",bithumb:\"빗썸 (이전 보관 기록)\"};\nfunction say(t){if(status)status.textContent=t;else if(document.querySelector(\".tn-archive-payload\")){let el=$(\"tn-save-status\");if(!el){el=document.createElement(\"p\");el.id=\"tn-save-status\";el.className=\"sub\";document.querySelector(\"main\").append(el)}el.textContent=t}}\nfunction db(){return new Promise((resolve,reject)=>{const r=indexedDB.open(\"trade-note-archive-v1\",1);r.onupgradeneeded=()=>r.result.createObjectStore(\"records\",{keyPath:\"key\"});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction read(d){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readonly\"),r=tx.objectStore(\"records\").getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction valid(p){return p&&p.schema===1&&Object.hasOwn(labels,p.source)&&/^[a-f0-9]{64}$/.test(p.scope)&&Number.isFinite(Date.parse(p.stamp))&&Array.isArray(p.orders)&&p.orders.length<=100000&&p.orders.every(o=>o&&typeof o.name===\"string\"&&typeof o.q===\"string\"&&/^\\d{4}-\\d{2}-\\d{2}$/.test(o.day)&&typeof o.side===\"string\")&&(p.source===\"stock\"?/^\\d{4}-\\d{2}$/.test(p.month)&&Array.isArray(p.daily)&&p.orders.every(o=>o.day.startsWith(p.month)):p.orders.every(o=>/^[a-f0-9]{64}$/.test(o.id)))}\nfunction rows(p){if(!valid(p))throw Error(\"invalid\");const base=p.source+\":\"+p.scope+\":\";\nif(p.source===\"stock\")return [{...p,key:base+p.month}];\nreturn p.orders.map(o=>({schema:1,source:p.source,scope:p.scope,stamp:p.stamp,orders:[o],key:base+o.id}))}\nfunction write(d,rs){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readwrite\"),store=tx.objectStore(\"records\");tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);for(const r of rs){const req=store.get(r.key);req.onsuccess=()=>{const old=req.result;if(!old||Date.parse(r.stamp)>=Date.parse(old.stamp)){if(old&&r.source===\"stock\"&&old.pnl_status===\"verified\"&&r.pnl_status!==\"verified\"){if(old.end===r.end){r.pnl=old.pnl;r.pnl_status=old.pnl_status;r.daily=old.daily}else{r.previous_verified=old.previous_verified||{end:old.end,pnl:old.pnl,daily:old.daily}}}store.put(r)}}}})}\nfunction text(tag,t,parent){const n=document.createElement(tag);n.textContent=t;parent.append(n);return n}\nasync function show(d){if(!$(\"archive-list\"))return;const el=$(\"archive-list\");el.replaceChildren();let all=await read(d), filter=$(\"archive-source\").value;let rs=all.filter(r=>filter===\"all\"||r.source===filter);text(\"p\",\"저장된 매매/주문 \"+rs.reduce((n,r)=>n+r.orders.length,0)+\"건 · 주식 월별 기록 \"+rs.filter(r=>r.source===\"stock\").length+\"개월\",el);\nconst groups=new Map();for(const r of rs){const month=r.source===\"stock\"?r.month:r.orders[0]?.day.slice(0,7);if(!month)continue;const k=r.source+\" \"+month+\" \"+r.scope;let g=groups.get(k);if(!g){g={source:r.source,month,orders:[],pnl:null,verified:false};groups.set(k,g)}g.orders.push(...r.orders);if(r.source===\"stock\"){g.pnl=r.pnl;g.verified=r.pnl_status===\"verified\"}}\nfor(const g of [...groups.values()].sort((a,b)=>b.month.localeCompare(a.month)||a.source.localeCompare(b.source))){const det=document.createElement(\"details\");det.className=\"line\";el.append(det);text(\"summary\",labels[g.source]+\" · \"+g.month+\" · \"+g.orders.length+\"건\"+(g.pnl!==null?\" · \"+(g.verified?\"\":\"미검증 \")+g.pnl+\"원\":\"\"),det);for(const o of g.orders.sort((a,b)=>b.day.localeCompare(a.day))){text(\"p\",o.day+\" · \"+o.name+\" · \"+([\"02\",\"bid\"].includes(o.side)?\"매수\":\"매도\")+\" \"+o.q+(o.p?\" × \"+o.p+\"원\":\"\"),det)}}\n}\nasync function fetchP(source,month){const q=new URLSearchParams({source});if(month)q.set(\"month\",month);const r=await fetch(\"/archive.json?\"+q,{credentials:\"same-origin\",cache:\"no-store\"});if(!r.ok)throw Error(\"조회 실패\");return (await r.json()).payload}\nasync function sync(d){const btn=$(\"archive-sync\");btn.disabled=true;let done=0,miss=0;try{const now=new Date();const parts=new Intl.DateTimeFormat(\"en-CA\",{timeZone:\"Asia/Seoul\",year:\"numeric\",month:\"2-digit\"}).formatToParts(now);const y=Number(parts.find(p=>p.type===\"year\").value),m=Number(parts.find(p=>p.type===\"month\").value);const targets=[];for(let i=11;i>=0;i--){const a=new Date(Date.UTC(y,m-1-i,1));for(const src of [\"stock\",\"upbit\"])targets.push([src,a.toISOString().slice(0,7)])}for(const [src,mon] of targets){say(\"동기화 \"+(done+miss+1)+\"/\"+targets.length+\" · \"+labels[src]+\" \"+(mon||\"\"));try{const p=await fetchP(src,mon);if(!p){miss++;continue}await write(d,rows(p));if(p.partial)miss++;else done++}catch(e){miss++}}say(\"동기화 완료: \"+done+\"개 조회 저장 · \"+miss+\"개 미연동/미완료\");await show(d)}finally{btn.disabled=false}}\nasync function main(){if(!status&&!document.querySelector(\".tn-archive-payload\"))return;let d;try{d=await db();for(const el of document.querySelectorAll(\".tn-archive-payload\"))await write(d,rows(JSON.parse(el.dataset.payload)));say(\"기기 보관 저장 완료\");if(!status){d.close();return}await show(d);$(\"archive-source\").onchange=()=>show(d).catch(()=>say(\"저장 조회 실패\"));$(\"archive-sync\").onclick=()=>sync(d).catch(()=>say(\"동기화 중 오류\"));$(\"archive-export\").onclick=async()=>{try{const records=await read(d);const blob=new Blob([JSON.stringify({schema:\"trade-note-device-archive-1\",records},null,2)],{type:\"application/json\"});const url=URL.createObjectURL(blob),a=document.createElement(\"a\");a.href=url;a.download=\"TRADE_NOTE_backup_\"+new Date().toISOString().slice(0,10)+\".json\";a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);say(\"백업 파일 저장을 시작했습니다. 파일 앱에서 확인하세요.\")}catch(e){say(\"백업 실패\")}};$(\"archive-import\").onchange=async e=>{try{const f=e.target.files[0];if(!f)return;if(f.size>50*1024*1024)throw Error(\"size\");const b=JSON.parse(await f.text());if(b.schema!==\"trade-note-device-archive-1\"||!Array.isArray(b.records)||b.records.length>100000||!b.records.every(valid))throw Error(\"format\");if(!confirm(\"백업의 거래정보를 이 기기에 병합할까요?\"))return;await write(d,b.records.flatMap(rows));await show(d);say(\"백업 병합 완료\")}catch(e){say(\"백업 복원 실패: 파일 형식을 확인하세요.\")}finally{e.target.value=\"\"}}}catch(e){say(\"이 기기의 저장소에 접근하지 못했습니다. Safari 설정을 확인하세요.\")}}\nmain();\n})();"
