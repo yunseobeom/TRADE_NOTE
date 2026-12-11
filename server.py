@@ -13,6 +13,8 @@ import json
 import os
 import re
 import secrets
+import struct
+import zlib
 import threading
 import time
 from decimal import Decimal, InvalidOperation
@@ -22,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.20"
+VERSION = "0.8.21"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -36,11 +38,69 @@ TOKEN = None
 TOKEN_UNTIL = 0.0
 LAST_LOGIN = 0.0
 CSS = """:root{color-scheme:light;--bg:#f4f6fa;--ink:#17263a;--sub:#63748b;--line:#e4e9f0;--blue:#254b83;--gain:#087d59;--loss:#c13748}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;-webkit-text-size-adjust:100%}main{max-width:620px;margin:auto;padding:16px 14px calc(28px + env(safe-area-inset-bottom))}h1{font-size:21px;letter-spacing:1.6px;margin:0;font-weight:850}h2{font-size:17px;margin:0;font-weight:750}h3{font-size:15px;margin:0}p{line-height:1.55}.sub,small{font-size:12px;color:var(--sub)}section{border:1px solid var(--line);background:#fff;border-radius:20px;margin:12px 0;padding:15px;box-shadow:0 4px 18px #21395706}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.top{margin-bottom:14px}.brand{display:flex;align-items:center;gap:10px}.mark{width:37px;height:37px;border-radius:12px;background:#1b3656;color:white;display:grid;place-items:center;font-size:23px;font-weight:800}.hero{background:#19334f;color:white;border:0;padding:19px 18px}.hero small,.hero .sub{color:#c3d2e4}.hero .amount{font-size:35px;font-weight:800;letter-spacing:-1.6px;margin:7px 0 15px}.hero .gain{color:#81e7ba}.hero .loss{color:#ffabb2}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;border-top:1px solid #ffffff24;padding-top:13px}.metric b{display:block;font-size:19px;margin-top:3px;font-variant-numeric:tabular-nums}.tabs{display:flex;border:1px solid var(--line);padding:4px;background:white;border-radius:13px;gap:4px;margin:12px 0}.tabs a{flex:1;text-align:center;padding:11px 3px;text-decoration:none;color:var(--sub);font-weight:650;font-size:13px;border-radius:9px}.tabs .active{background:#e8eef8;color:#234c85}.monthnav{display:grid;grid-template-columns:38px 1fr 38px;align-items:center;text-align:center;gap:8px;margin-bottom:12px}.arrow{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--line);border-radius:11px;text-decoration:none;color:var(--blue);font-size:23px}.arrow.off{opacity:.3}.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.day{min-height:60px;background:#f6f8fb;border:1px solid transparent;border-radius:9px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:6px 1px;text-decoration:none;color:inherit;gap:3px;min-width:0;font-variant-numeric:tabular-nums}.day small{font-size:10px;line-height:1.18;text-align:center;letter-spacing:-.4px;overflow-wrap:anywhere;max-width:100%}.day .pnl{font-weight:750}.day .count{font-size:9px;color:#6b7b90}.day.chosen{border-color:#315f9c;box-shadow:inset 0 0 0 1px #315f9c}.day.today>span:first-child{font-weight:850;text-decoration:underline;text-underline-offset:3px}.day.up{background:#ecf8f2}.day.down{background:#fff1f2}.dow{text-align:center;font-size:11px;font-weight:600;padding:6px 0;color:var(--sub)}.sun,.loss{color:var(--loss)}.sat{color:#2866bd}.gain{color:var(--gain)}.muted{opacity:.33}.amount{font-size:26px;font-weight:780;font-variant-numeric:tabular-nums}.line{padding:11px 0;border-bottom:1px solid var(--line)}.line:last-child{border:0}.tag{display:inline-block;font-size:11px;font-weight:700;padding:3px 7px;border-radius:7px;background:#edf1f7;color:#526780}.buy{background:#fcebed;color:#b33142}.sell{background:#eaf1ff;color:#2d5a9b}.warn{color:#97531c;font-size:13px}.stockname{font-weight:700;overflow-wrap:anywhere;max-width:100%}.detailhead{padding-bottom:10px;border-bottom:1px solid var(--line)}.detailpnl{font-size:24px;font-weight:780}.meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:5px}.meta small{font-size:11px}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions a{flex:1;text-align:center;min-width:100px}.statusdot{display:inline-block;width:7px;height:7px;background:var(--gain);border-radius:50%;margin-right:5px}.statusdot.partial{background:#c88735}a{color:var(--blue)}button,.btn,input{font:inherit;padding:12px;border:1px solid #d5deea;border-radius:12px;background:white;color:var(--ink)}button,.btn{background:#19334f;color:white;text-decoration:none;cursor:pointer;font-weight:650}.btn.light{background:#fff;color:var(--blue)}.btn.compact{font-size:12px;padding:8px 11px}input{width:100%;margin:8px 0 12px;font-size:16px}.monthpick{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px}.monthpick label{font-size:12px;color:var(--sub)}.monthpick select{flex:1;min-width:110px;border:1px solid var(--line);border-radius:10px;padding:8px;font:inherit;color:var(--ink);background:white}.monthpick button{min-height:36px}form.refreshform{margin:0}form.refreshform button{min-height:44px;min-width:100px}footer{color:var(--sub);font-size:11px;line-height:1.7;padding:8px 3px}details summary{font-weight:650;cursor:pointer}.summaryline{margin:8px 0 0}a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid #487bbd;outline-offset:2px}@media(max-width:375px){main{padding:12px 8px}section{padding:12px}.day{min-height:55px}.day small{font-size:9px}.hero .amount{font-size:30px}}"""
+# Shared brand mark for the header, browser favicon and iOS home screen.
+APP_ICON_SVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 180 180\" role=\"img\" aria-label=\"TRADE NOTE\"><defs><linearGradient id=\"tn-bg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop stop-color=\"#213F60\"/><stop offset=\"1\" stop-color=\"#0C2138\"/></linearGradient></defs><rect width=\"180\" height=\"180\" rx=\"38\" fill=\"url(#tn-bg)\"/><path d=\"M53 39H125Q136 39 136 50V130Q136 141 125 141H53Q44 141 44 131V49Q44 39 53 39Z\" fill=\"none\" stroke=\"#E9F2FC\" stroke-width=\"8\"/><path d=\"M64 59H114M64 74H92\" fill=\"none\" stroke=\"#A8BED3\" stroke-width=\"6\" stroke-linecap=\"round\"/><path d=\"M64 115L84 95L102 104L123 82\" fill=\"none\" stroke=\"#79E3BA\" stroke-width=\"9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M110 82H123V95\" fill=\"none\" stroke=\"#79E3BA\" stroke-width=\"7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+_APP_ICON_PNG = None
+
+def apple_icon_png():
+    # Dependency-free PNG; 2x supersampling. No external images or network calls.
+    global _APP_ICON_PNG
+    if _APP_ICON_PNG is not None: return _APP_ICON_PNG
+    size=180
+    segments=[
+        ((53,39),(125,39),8,(233,242,252)),((125,39),(136,50),8,(233,242,252)),
+        ((136,50),(136,130),8,(233,242,252)),((136,130),(125,141),8,(233,242,252)),
+        ((125,141),(53,141),8,(233,242,252)),((53,141),(44,131),8,(233,242,252)),
+        ((44,131),(44,49),8,(233,242,252)),((44,49),(53,39),8,(233,242,252)),
+        ((64,59),(114,59),6,(168,190,211)),((64,74),(92,74),6,(168,190,211)),
+        ((64,115),(84,95),9,(121,227,186)),((84,95),(102,104),9,(121,227,186)),
+        ((102,104),(123,82),9,(121,227,186)),((110,82),(123,82),7,(121,227,186)),((123,82),(123,95),7,(121,227,186))]
+    def pixel(x,y):
+        t=(x+y)/(2*size)
+        color=tuple(round(a+(b-a)*t) for a,b in zip((33,63,96),(12,33,56)))
+        for (ax,ay),(bx,by),w,rgb in segments:
+            if x<min(ax,bx)-w or x>max(ax,bx)+w or y<min(ay,by)-w or y>max(ay,by)+w: continue
+            dx,dy=bx-ax,by-ay
+            k=max(0,min(1,((x-ax)*dx+(y-ay)*dy)/(dx*dx+dy*dy)))
+            if (x-ax-k*dx)**2+(y-ay-k*dy)**2<=(w/2)**2: color=rgb
+        return color
+    raw=bytearray()
+    for y in range(size):
+        raw.append(0)
+        for x in range(size):
+            samples=[pixel(x+dx,y+dy) for dx in (.25,.75) for dy in (.25,.75)]
+            raw.extend(round(sum(s[i] for s in samples)/4) for i in range(3))
+    def chunk(kind,data):
+        return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data)&0xffffffff)
+    _APP_ICON_PNG=b"\\x89PNG\\r\\n\\x1a\\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",size,size,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(bytes(raw),9))+chunk(b"IEND",b"")
+    return _APP_ICON_PNG
+
+CSS += """
+:root{--bg:#eef3f8;--ink:#15283e;--sub:#5b7088;--line:#dce5ef;--blue:#285888;--gain:#087d59;--loss:#bc3048}
+body{background:linear-gradient(180deg,#e7eef6 0,#f3f6fa 320px,#f3f6fa 100%);font-size:15px}
+main{max-width:620px;padding:calc(16px + env(safe-area-inset-top)) 14px calc(28px + env(safe-area-inset-bottom))}
+.top{margin-bottom:18px}.brand{gap:12px}.brand h1{font-size:20px;letter-spacing:1.9px;line-height:1.15}.brand small{font-size:11px;letter-spacing:.15px;display:block;margin-top:5px}
+.mark{width:44px;height:44px;border-radius:12px;overflow:hidden;background:none;box-shadow:0 4px 11px #0e29452b;flex-shrink:0}.mark img{display:block;width:100%;height:100%}
+.quicklinks{gap:8px;margin:10px 0 14px}.quicklinks a{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;min-height:42px;border:1px solid #d6e1ec;background:#ffffffb8;border-radius:12px;font-size:12px;font-weight:700;text-decoration:none}.quicklinks a span{font-size:18px;line-height:1;color:#37698f}
+section{border-radius:18px;padding:16px;margin:12px 0;box-shadow:0 5px 16px #18354f08}
+.tabs{gap:4px;padding:4px;border-radius:14px;margin:10px 0}.tabs a{min-width:0;min-height:42px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;padding:8px 2px;white-space:nowrap}
+.account-tabs{background:#dce6f1;border:0;padding:4px}.account-tabs a{color:#405b76}.account-tabs .active{color:#fff;background:#1a3856;box-shadow:0 2px 6px #142b4820}
+.section-tabs{background:white;border-color:#dbe5ef}.section-tabs .active{color:#204c7d;background:#e8eff8}
+.strategy-tabs{background:transparent;border:0;gap:5px;padding:0}.strategy-tabs a{border:1px solid #dbe5ef;background:#fff;min-height:38px;font-size:12px;border-radius:10px}.strategy-tabs .active{border-color:#b4d7cd;background:#e2f3ed;color:#08664c}
+.hero{background:linear-gradient(125deg,#203f60,#122d48 65%,#10273e);border:0;border-radius:20px;padding:20px 18px;box-shadow:0 10px 24px #172f4a1f}.hero .amount{font-size:clamp(28px,8.5vw,39px);line-height:1.2;letter-spacing:-1.6px;margin:10px 0 15px;overflow-wrap:anywhere}.hero small,.hero .sub{color:#c6d6e6;font-size:12px}.hero .gain{color:#83e5bb}.hero .loss{color:#ffb0bd}
+.hero-rate{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:-5px 0 14px;font-size:12px;color:#c6d6e6}.hero-rate strong{font-size:19px;font-variant-numeric:tabular-nums}.metrics{gap:8px;padding-top:13px}.metric+.metric{border-left:1px solid #ffffff20;padding-left:9px}.metric b{font-size:20px}
+.monthpick{gap:7px}.monthpick label{font-size:11px}.monthpick select{min-width:0;font-size:14px;padding:9px 8px}.monthnav{margin:8px 0 12px}.monthnav h2{font-size:20px;letter-spacing:-.6px}.arrow{width:36px;height:36px;border-color:#dbe5ef;background:#f8fafc}
+.cal{gap:3px}.day{min-height:70px;padding:7px 0;gap:4px;border-radius:8px;background:#f2f5f9}.day>span:first-child{font-size:15px;font-weight:600}.day small{font-size:10px;letter-spacing:-.5px;line-height:1.15}.day .pnl{font-size:clamp(8px,2.4vw,11px);white-space:nowrap;overflow-wrap:normal;font-weight:800;letter-spacing:-.55px;max-width:none}.day .partialmark{font-size:8px;line-height:1;color:#8a5d24}.day .count{font-size:10px;color:#64788d}.day.up{background:#e5f5ee}.day.down{background:#fcebf0}.day.chosen{border-color:#315f9c;box-shadow:inset 0 0 0 1px #315f9c}.day.today>span:first-child{text-decoration:none;border-radius:50%;background:#d9e7f6;min-width:23px;padding:2px}.dow{font-size:11px;padding:7px 0}
+.detailhead{padding-bottom:13px}.detailpnl{font-size:29px;letter-spacing:-.8px;margin-top:5px}.line{padding:13px 0}.tag{border-radius:6px}.btn.light,button.btn.light{border-color:#d3dfea;background:#fff}.refreshform .btn{min-height:44px;font-size:12px}.sub{line-height:1.6}.warn{line-height:1.55}.statusdot{box-shadow:0 0 0 3px #087d5914}.statusdot.partial{box-shadow:0 0 0 3px #c8873514}
+@media(max-width:375px){main{padding-left:9px;padding-right:9px}section{padding:12px}.cal{gap:2px}.day{min-height:64px}.day .pnl{font-size:8px;letter-spacing:-.55px}.tabs a{font-size:12px}.hero{padding:18px 14px}.hero .amount{font-size:30px}}
+@media(prefers-reduced-motion:no-preference){a,button{transition:background .12s,border-color .12s}button:active,.btn:active{opacity:.82}}
+"""
+
 def e(value):
     return escape(str(value), quote=True)
 
 def shell(body):
-    return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true">T</div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main><script src="/navigation.js" defer></script><script src="/archive.js" defer></script></html>'
+    return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#eef3f8"><meta name="apple-mobile-web-app-title" content="TRADE NOTE"><link rel="icon" type="image/svg+xml" href="/icon.svg?v=21"><link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=21"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true"><img src="/icon.svg?v=21" alt="" width="44" height="44"></div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main><script src="/navigation.js" defer></script><script src="/archive.js" defer></script></html>'
 
 def login_page(message=""):
     return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 매도 확정 손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><label style="display:flex;align-items:center;gap:8px;margin:0 0 14px"><input type="checkbox" name="remember" value="1" style="width:auto;margin:0">이 개인 기기에서 7일간 로그인 유지</label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 기본 12시간 · 개인 기기 선택 시 7일 유지 · 공용 기기에서는 선택하지 마세요. Safari 암호 자동완성 사용 가능</small></section>')
@@ -66,6 +126,18 @@ def money(n, signed=False):
     if n is None:
         return "—"
     return ("+" if signed and n > 0 else "") + format(n, ",.0f") + "원"
+
+def calendar_pnl(n,partial=False):
+    # Full precision is retained in the detail view. Only the tiny cell is compact.
+    rounded=format(n,",.0f")
+    if abs(n)<100000:
+        label=("+" if n>0 else "")+rounded
+    else:
+        label="≈"+("+" if n>0 else "-")+format(abs(n)/Decimal(10000),".1f").rstrip("0").rstrip(".")+"만"
+        if abs(n)>=100000000:
+            label="≈"+("+" if n>0 else "-")+format(abs(n)/Decimal(100000000),".1f").rstrip("0").rstrip(".")+"억"
+    exact=money(n,True)+(" · 일부 매도 제외" if partial else "")
+    return '<small class="pnl '+tone(n)+'" title="'+e(exact)+'" aria-label="'+e(exact)+'">'+e(label)+('</small><small class="partialmark" aria-label="일부 매도 제외">일부</small>' if partial else '</small>')
 
 def qty(n):
     return format(n, ",f").rstrip("0").rstrip(".") if n % 1 else format(n, ",.0f")
@@ -501,7 +573,7 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
     messages={"fresh":"증권사 최신 데이터 조회 완료","cooldown":"방금 조회한 데이터입니다. 10초 후 다시 조회할 수 있습니다.","stale":"새 조회에 실패했습니다. 마지막 정상 조회 데이터를 표시합니다.","partial":"재조회 완료. 일부 항목을 확인하지 못했습니다."}
     if refresh_status in messages:
         body+='<p role="status" class="'+("warn" if refresh_status in ("stale","partial") else "sub")+'">'+e(messages[refresh_status])+'</p>'
-    body+='<nav class="tabs" aria-label="메뉴">'+''.join('<a class="'+('active' if view==key else '')+'" href="'+url(key)+'"'+(' aria-current="page"' if view==key else '')+'>'+label+'</a>' for key,label in (("calendar","손익 달력"),("holdings","보유 종목"),("performance","성과 분석"),("settings","관리")))+'</nav>'
+    body+='<nav class="tabs section-tabs" aria-label="메뉴">'+''.join('<a class="'+('active' if view==key else '')+'" href="'+url(key)+'"'+(' aria-current="page"' if view==key else '')+'>'+label+'</a>' for key,label in (("calendar","손익 달력"),("holdings","보유 종목"),("performance","성과 분석"),("settings","관리")))+'</nav>'
     if not all(ok.values()):
         labels={"trades":"체결","holdings":"보유잔고","profits":"종목별 손익","daily":"일별 손익"}
         body+='<p class="warn">일부 조회가 불완전합니다: '+e(", ".join(labels[k] for k,v in ok.items() if not v))+'. 확인되지 않은 값을 확정 손익으로 표시하지 않습니다.</p>'
@@ -525,10 +597,10 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
                 active=start<=d<=end
                 classes="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==end else "")+(" up" if pnl is not None and pnl>0 else " down" if pnl is not None and pnl<0 else "")
                 body+=('<a class="'+classes+'" href="'+url(day=d)+'"'+(' aria-current="date"' if d==chosen else '')+'>' if active else '<div class="'+classes+'">')+'<span class="'+color+'">'+str(d.day)+'</span>'
-                if pnl is not None: body+='<small class="pnl '+tone(pnl)+'">'+money(pnl,True)+'</small>'
+                if pnl is not None: body+=calendar_pnl(pnl)
                 if total: body+='<small class="count">'+count(total,ok["trades"])+'건</small>'
                 body+='</a>' if active else '</div>'
-        body+='</div><p class="sub summaryline">초록 수익 · 빨강 손실 · 날짜를 누르면 상세 내역 표시</p></section>'
+        body+='</div><p class="sub summaryline">단위 원 · 초록 수익 · 빨강 손실 · ≈ 축약 금액 · 날짜를 누르면 정확한 금액 표시</p></section>'
         day=shown["values"].get(chosen,{})
         p=day.get("pnl")
         body+='<section id="detail"><div class="detailhead"><div class="row"><h2>'+e(chosen.strftime("%m월 %d일"))+' 매매 내역</h2><span class="tag">선택 날짜</span></div><div class="detailpnl '+tone(p)+'">'+money(p,True)+'</div><small>'+("종목별 손익 합산 · 일별 대조 미완료" if shown["source"]=="item_sum_unreconciled" else "일별 매도 확정 손익 · "+rate(day.get("rate")))+'</small></div>'
@@ -1156,7 +1228,7 @@ def short_estimate(source,a,month):
     return est
 
 def coin_strategy_tabs(source,month,selected,mode):
-    return '<nav class="tabs" aria-label="투자 유형">'+''.join('<a class="'+('active' if mode==key else '')+'" href="'+e("/app?"+urlencode(dict(view="accounts",source=source,month=month,coin_view=key,**({"day":selected} if selected else {}))))+'"'+(' aria-current="page"' if mode==key else '')+'>'+label+'</a>' for key,label in (("calendar","전체투자"),("long","장기투자"),("short","단기투자")))+'</nav>'
+    return '<nav class="tabs strategy-tabs" aria-label="투자 유형">'+''.join('<a class="'+('active' if mode==key else '')+'" href="'+e("/app?"+urlencode(dict(view="accounts",source=source,month=month,coin_view=key,**({"day":selected} if selected else {}))))+'"'+(' aria-current="page"' if mode==key else '')+'>'+label+'</a>' for key,label in (("calendar","전체투자"),("long","장기투자"),("short","단기투자")))+'</nav>'
 
 LONG_BASELINE_JS = "(()=>{\"use strict\";const box=document.getElementById(\"long-baseline\");if(!box)return;const key=\"tn-long-baseline-v1:\"+box.dataset.scope, rows=[...box.querySelectorAll(\"[data-coin]\")], msg=document.getElementById(\"long-status\"), date=document.getElementById(\"long-date\");const say=t=>msg.textContent=t;const valid=v=>typeof v===\"string\"&&/^\\d{1,19}(\\.\\d{1,18})?$/.test(v);function units(v){const [a,b=\"\"]=v.split(\".\");return BigInt(a)*10n**18n+BigInt(b.padEnd(18,\"0\"))}function format(v){const neg=v<0n;if(neg)v=-v;const a=v/10n**18n,b=(v%10n**18n).toString().padStart(18,\"0\").replace(/0+$/,\"\");return(neg?\"-\":\"\")+a.toString()+(b?\".\"+b:\"\")}let data={date:\"\",quantities:{}};try{const raw=localStorage.getItem(key);if(raw){const p=JSON.parse(raw);if(p&&typeof p.date===\"string\"&&p.quantities&&typeof p.quantities===\"object\")data=p}}catch(e){say(\"이 기기의 저장 데이터를 읽지 못했습니다.\")}date.value=data.date||\"\";function update(){for(const row of rows){const input=row.querySelector(\"input\"),out=row.querySelector(\"output\"),v=input.value.trim(),current=row.dataset.current;if(!v){out.textContent=\"미설정\";continue}if(!valid(v)||!valid(current)){out.textContent=\"수량 확인 필요\";continue}const diff=units(current)-units(v);out.textContent=diff<0n?\"기준 대비 부족 \"+format(-diff)+\"개\":diff===0n?\"장기 기준수량 유지\":\"기준 초과 \"+format(diff)+\"개 (단기·미분류 후보)\"}}for(const row of rows){const input=row.querySelector(\"input\"),v=data.quantities[row.dataset.coin];if(valid(v))input.value=v;input.addEventListener(\"input\",update);row.querySelector(\"button\").onclick=()=>{input.value=row.dataset.current;update()}}update();document.getElementById(\"long-save\").onclick=()=>{if(!date.value){say(\"기준일을 선택하세요.\");return}if(date.value>box.dataset.today){say(\"미래 날짜는 기준일로 저장할 수 없습니다.\");return}const next=Object.assign(Object.create(null),data.quantities);for(const row of rows){const v=row.querySelector(\"input\").value.trim();if(v&&!valid(v)){say(row.dataset.coin+\" 수량을 확인하세요.\");return}if(v)next[row.dataset.coin]=v;else delete next[row.dataset.coin]}try{localStorage.setItem(key,JSON.stringify({date:date.value,quantities:next}));data={date:date.value,quantities:next};say(\"이 기기에 장기 기준수량을 저장했습니다.\")}catch(e){say(\"저장 실패 · Safari 저장소 설정을 확인하세요.\")}}})();"
 
@@ -1224,7 +1296,7 @@ COIN_SCAN_JS = """(()=>{const b=document.getElementById("coin-scan");if(!b)retur
 
 def account_nav(source="stock"):
     links=(("all","전체"),("stock","미니스탁"),("upbit","업비트"))
-    return '<div class="row"><a href="/app?view=archive">누적 보관</a><a href="/app?view=monthly">월별 투자 성과</a></div><nav class="tabs" aria-label="계좌 선택">'+''.join('<a class="'+("active" if source==key else "")+'" href="'+("/app" if key=="stock" else "/app?view=accounts&amp;source="+key)+'"'+(' aria-current="page"' if key==source else '')+'>'+label+'</a>' for key,label in links)+'</nav>'
+    return '<div class="row quicklinks"><a href="/app?view=archive"><span aria-hidden="true">▤</span> 누적 보관</a><a href="/app?view=monthly"><span aria-hidden="true">▥</span> 월별 투자 성과</a></div><nav class="tabs account-tabs" aria-label="계좌 선택">'+''.join('<a class="'+("active" if source==key else "")+'" href="'+("/app" if key=="stock" else "/app?view=accounts&amp;source="+key)+'"'+(' aria-current="page"' if key==source else '')+'>'+label+'</a>' for key,label in links)+'</nav>'
 
 def stock_account_summary(data):
     if data is None or not data["ok"]["holdings"]: return dict(status="failed")
@@ -1273,9 +1345,9 @@ def render_coin_calendar(source,a,month,selected=None,today=None,mode="calendar"
     if est.get("reverse_count"): hero_note+=" · 현재 평균 매수가 역산 포함"
     if not est["ready"] and est.get("coverage_months") is not None: hero_note+=" · "+str(est["coverage_months"])+"/"+str(len(est.get("scan_months",months)))+"개월 조회"
     if short:
-        hero_label="단기투자 손익 (자동 매칭 추정)"
+        hero_label="단기투자 손익 (자동 매칭 추정"+(" · 확인분" if est["missing"] and est["known"] else "")+")"
         hero_note=("매칭분 수익률 "+rate(est["rate"])+" · 확인 필요 "+str(est["missing"])+"건") if est["ready"] else "단기 매수·매도 이력 조회 필요"
-    body='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · '+e(hero_label)+'</small><div class="amount '+tone(hero_pnl)+'">'+e(hero_value)+'</div><div class="metrics"><div class="metric"><small>매수</small><b>'+str(buys)+("+" if partial else "")+'건</b></div><div class="metric"><small>매도</small><b>'+str(sells)+("+" if partial else "")+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+str(sum(d.get("total") is not None for d in est["days"].values()))+("+" if partial else "")+'일</b></div></div></section>'
+    body='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · '+e(hero_label)+'</small><div class="amount '+tone(hero_pnl)+'">'+e(hero_value)+'</div>'+('<div class="hero-rate"><span>매도 원가 대비 수익률</span><strong class="'+tone(est["rate"])+'">'+rate(est["rate"])+'</strong></div>' if est["rate"] is not None else '')+'<div class="metrics"><div class="metric"><small>매수</small><b>'+str(buys)+("+" if partial else "")+'건</b></div><div class="metric"><small>매도</small><b>'+str(sells)+("+" if partial else "")+'건</b></div><div class="metric"><small>전체 손익일</small><b>'+str(sum(d.get("total") is not None for d in est["days"].values()))+("+" if partial else "")+'일</b></div></div></section>'
     if short:
         body+='<p class="sub">장기 보유 원가와 무관한 전략 손익 · 자동 매칭 '+str(est["known"])+'건 · 수수료 반영 · 공식 계좌 손익과 다름</p>'
     body+='<p id="coin-progress" class="sub" role="status">'+e(hero_note)+'</p>'
@@ -1299,11 +1371,11 @@ def render_coin_calendar(source,a,month,selected=None,today=None,mode="calendar"
             fully_known=pnl is not None and not daily.get("missing")
             cls="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==today else "")+(" up" if fully_known and pnl>0 else " down" if fully_known and pnl<0 else "")
             body+=('<a class="'+cls+'" href="'+url(day=d)+'#coin-detail"'+(' aria-current="date"' if d==chosen else '')+'>' if active else '<div class="'+cls+'">')+'<span class="'+color+'">'+str(d.day)+'</span>'
-            if pnl is not None: body+='<small class="pnl '+tone(pnl)+'">'+money(pnl,True)+('*' if daily.get("missing") else '')+'</small>'
+            if pnl is not None: body+=calendar_pnl(pnl,bool(daily.get("missing")))
             elif n_sell: body+='<small class="count">'+("확인 필요" if short else "손익 미확인")+'</small>'
             if rs: body+='<small class="count">'+str(len(rs))+("+" if partial else "")+'건</small>'
             body+='</a>' if active else '</div>'
-    body+='</div><p class="sub">초록 수익 · 빨강 손실 (추정) · * 일부 매도 제외 · 날짜를 누르면 상세 내역 표시</p>'
+    body+='</div><p class="sub">단위 원 · 초록 수익 · 빨강 손실 (추정) · ≈ 축약 금액 · 일부 = 미확인 매도 제외 · 날짜 선택 시 정확한 금액</p>'
     diagnostic=a.get("order_diagnostic",{})
     if partial: body+='<p class="warn">일부 또는 전체 주문 조회 미완료 · 빈 날짜는 거래가 없음을 보장하지 않습니다.</p>'
     elif not grouped: body+='<p class="sub">선택 월에 조회된 체결 주문이 없습니다. 이전 달도 선택할 수 있습니다.</p>'
@@ -1342,7 +1414,7 @@ def render_coin_calendar(source,a,month,selected=None,today=None,mode="calendar"
     return body+'</section>'+monthly_amounts
 
 def coin_tabs(source,month,selected,coin_view):
-    return '<nav class="tabs" aria-label="메뉴">'+''.join('<a class="'+('active' if coin_view==key or (key=="calendar" and coin_view in ("short","long")) else '')+'" href="'+e("/app?"+urlencode(dict(view="accounts",source=source,month=month,coin_view=key,**({"day":selected} if selected else {}))))+'"'+(' aria-current="page"' if coin_view==key else '')+'>'+label+'</a>' for key,label in (("calendar","손익 달력"),("holdings","보유 종목"),("performance","성과 분석"),("settings","관리")))+'</nav>'
+    return '<nav class="tabs section-tabs" aria-label="메뉴">'+''.join('<a class="'+('active' if coin_view==key or (key=="calendar" and coin_view in ("short","long")) else '')+'" href="'+e("/app?"+urlencode(dict(view="accounts",source=source,month=month,coin_view=key,**({"day":selected} if selected else {}))))+'"'+(' aria-current="page"' if coin_view==key else '')+'>'+label+'</a>' for key,label in (("calendar","손익 달력"),("holdings","보유 종목"),("performance","성과 분석"),("settings","관리")))+'</nav>'
 
 def coin_performance(source,a,month):
     orders=a.get("orders",[])
@@ -1525,6 +1597,12 @@ def test_exchange():
     assert estimate_short_orders([dict(sb,fee=None),ss],"2026-04")["known"]==0
     assert '단기투자 손익' in render_coin_calendar("upbit",dict(orders=[ss],orders_ok=True,estimate=se),"2026-04","2026-04-01",dt.date(2026,12,11),mode="short")
     assert "장기투자" in coin_strategy_tabs("upbit","2026-04",None,"short")
+    assert "/apple-touch-icon.png?v=21" in shell("")
+    assert "viewBox" in APP_ICON_SVG and apple_icon_png().startswith(b"\\x89PNG\\r\\n\\x1a\\n")
+    assert struct.unpack(">II",apple_icon_png()[16:24])==(180,180)
+    assert "+19,691" in calendar_pnl(Decimal(19691)) and "19,691원" in calendar_pnl(Decimal(19691))
+    assert "≈+150만" in calendar_pnl(Decimal(1500000))
+    assert "일부" in calendar_pnl(Decimal(1234),True)
     print("TRADE_NOTE_EXCHANGE_SELFTEST OK "+VERSION,flush=True)
 
 ARCHIVE_JS = "(()=>{\n\"use strict\";\nconst $=id=>document.getElementById(id);\nconst status=$(\"archive-status\");\nconst labels={stock:\"미니스탁\",upbit:\"업비트\",bithumb:\"빗썸 (이전 보관 기록)\"};\nfunction say(t){if(status)status.textContent=t;else if(document.querySelector(\".tn-archive-payload\")){let el=$(\"tn-save-status\");if(!el){el=document.createElement(\"p\");el.id=\"tn-save-status\";el.className=\"sub\";document.querySelector(\"main\").append(el)}el.textContent=t}}\nfunction db(){return new Promise((resolve,reject)=>{const r=indexedDB.open(\"trade-note-archive-v1\",1);r.onupgradeneeded=()=>r.result.createObjectStore(\"records\",{keyPath:\"key\"});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction read(d){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readonly\"),r=tx.objectStore(\"records\").getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction valid(p){return p&&p.schema===1&&Object.hasOwn(labels,p.source)&&/^[a-f0-9]{64}$/.test(p.scope)&&Number.isFinite(Date.parse(p.stamp))&&Array.isArray(p.orders)&&p.orders.length<=100000&&p.orders.every(o=>o&&typeof o.name===\"string\"&&typeof o.q===\"string\"&&/^\\d{4}-\\d{2}-\\d{2}$/.test(o.day)&&typeof o.side===\"string\")&&(p.source===\"stock\"?/^\\d{4}-\\d{2}$/.test(p.month)&&Array.isArray(p.daily)&&p.orders.every(o=>o.day.startsWith(p.month)):p.orders.every(o=>/^[a-f0-9]{64}$/.test(o.id)))}\nfunction rows(p){if(!valid(p))throw Error(\"invalid\");const base=p.source+\":\"+p.scope+\":\";\nif(p.source===\"stock\")return [{...p,key:base+p.month}];\nreturn p.orders.map(o=>({schema:1,source:p.source,scope:p.scope,stamp:p.stamp,orders:[o],key:base+o.id}))}\nfunction write(d,rs){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readwrite\"),store=tx.objectStore(\"records\");tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);for(const r of rs){const req=store.get(r.key);req.onsuccess=()=>{const old=req.result;if(!old||Date.parse(r.stamp)>=Date.parse(old.stamp)){if(old&&r.source===\"stock\"&&old.pnl_status===\"verified\"&&r.pnl_status!==\"verified\"){if(old.end===r.end){r.pnl=old.pnl;r.pnl_status=old.pnl_status;r.daily=old.daily}else{r.previous_verified=old.previous_verified||{end:old.end,pnl:old.pnl,daily:old.daily}}}store.put(r)}}}})}\nfunction text(tag,t,parent){const n=document.createElement(tag);n.textContent=t;parent.append(n);return n}\nasync function show(d){if(!$(\"archive-list\"))return;const el=$(\"archive-list\");el.replaceChildren();let all=await read(d), filter=$(\"archive-source\").value;let rs=all.filter(r=>filter===\"all\"||r.source===filter);text(\"p\",\"저장된 매매/주문 \"+rs.reduce((n,r)=>n+r.orders.length,0)+\"건 · 주식 월별 기록 \"+rs.filter(r=>r.source===\"stock\").length+\"개월\",el);\nconst groups=new Map();for(const r of rs){const month=r.source===\"stock\"?r.month:r.orders[0]?.day.slice(0,7);if(!month)continue;const k=r.source+\" \"+month+\" \"+r.scope;let g=groups.get(k);if(!g){g={source:r.source,month,orders:[],pnl:null,verified:false};groups.set(k,g)}g.orders.push(...r.orders);if(r.source===\"stock\"){g.pnl=r.pnl;g.verified=r.pnl_status===\"verified\"}}\nfor(const g of [...groups.values()].sort((a,b)=>b.month.localeCompare(a.month)||a.source.localeCompare(b.source))){const det=document.createElement(\"details\");det.className=\"line\";el.append(det);text(\"summary\",labels[g.source]+\" · \"+g.month+\" · \"+g.orders.length+\"건\"+(g.pnl!==null?\" · \"+(g.verified?\"\":\"미검증 \")+g.pnl+\"원\":\"\"),det);for(const o of g.orders.sort((a,b)=>b.day.localeCompare(a.day))){text(\"p\",o.day+\" · \"+o.name+\" · \"+([\"02\",\"bid\"].includes(o.side)?\"매수\":\"매도\")+\" \"+o.q+(o.p?\" × \"+o.p+\"원\":\"\"),det)}}\n}\nasync function fetchP(source,month){const q=new URLSearchParams({source});if(month)q.set(\"month\",month);const r=await fetch(\"/archive.json?\"+q,{credentials:\"same-origin\",cache:\"no-store\"});if(!r.ok)throw Error(\"조회 실패\");return (await r.json()).payload}\nasync function sync(d){const btn=$(\"archive-sync\");btn.disabled=true;let done=0,miss=0;try{const now=new Date();const parts=new Intl.DateTimeFormat(\"en-CA\",{timeZone:\"Asia/Seoul\",year:\"numeric\",month:\"2-digit\"}).formatToParts(now);const y=Number(parts.find(p=>p.type===\"year\").value),m=Number(parts.find(p=>p.type===\"month\").value);const targets=[];for(let i=11;i>=0;i--){const a=new Date(Date.UTC(y,m-1-i,1));for(const src of [\"stock\",\"upbit\"])targets.push([src,a.toISOString().slice(0,7)])}for(const [src,mon] of targets){say(\"동기화 \"+(done+miss+1)+\"/\"+targets.length+\" · \"+labels[src]+\" \"+(mon||\"\"));try{const p=await fetchP(src,mon);if(!p){miss++;continue}await write(d,rows(p));if(p.partial)miss++;else done++}catch(e){miss++}}say(\"동기화 완료: \"+done+\"개 조회 저장 · \"+miss+\"개 미연동/미완료\");await show(d)}finally{btn.disabled=false}}\nasync function main(){if(!status&&!document.querySelector(\".tn-archive-payload\"))return;let d;try{d=await db();for(const el of document.querySelectorAll(\".tn-archive-payload\"))await write(d,rows(JSON.parse(el.dataset.payload)));say(\"기기 보관 저장 완료\");if(!status){d.close();return}await show(d);$(\"archive-source\").onchange=()=>show(d).catch(()=>say(\"저장 조회 실패\"));$(\"archive-sync\").onclick=()=>sync(d).catch(()=>say(\"동기화 중 오류\"));$(\"archive-export\").onclick=async()=>{try{const records=await read(d);const blob=new Blob([JSON.stringify({schema:\"trade-note-device-archive-1\",records},null,2)],{type:\"application/json\"});const url=URL.createObjectURL(blob),a=document.createElement(\"a\");a.href=url;a.download=\"TRADE_NOTE_backup_\"+new Date().toISOString().slice(0,10)+\".json\";a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);say(\"백업 파일 저장을 시작했습니다. 파일 앱에서 확인하세요.\")}catch(e){say(\"백업 실패\")}};$(\"archive-import\").onchange=async e=>{try{const f=e.target.files[0];if(!f)return;if(f.size>50*1024*1024)throw Error(\"size\");const b=JSON.parse(await f.text());if(b.schema!==\"trade-note-device-archive-1\"||!Array.isArray(b.records)||b.records.length>100000||!b.records.every(valid))throw Error(\"format\");if(!confirm(\"백업의 거래정보를 이 기기에 병합할까요?\"))return;await write(d,b.records.flatMap(rows));await show(d);say(\"백업 병합 완료\")}catch(e){say(\"백업 복원 실패: 파일 형식을 확인하세요.\")}finally{e.target.value=\"\"}}}catch(e){say(\"이 기기의 저장소에 접근하지 못했습니다. Safari 설정을 확인하세요.\")}}\nmain();\n})();"
@@ -1633,14 +1711,14 @@ NAVIGATION_JS = """(()=>{if(location.pathname.replace(/\\/$/,"")!=="/refresh")re
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def reply(self,status,content="",cookie=None,location=None,mime="text/html; charset=utf-8",filename=None):
-        raw=content.encode()
+        raw=content if isinstance(content,bytes) else content.encode()
         self.send_response(status)
         self.send_header("Content-Type",mime)
         self.send_header("Content-Length",str(len(raw)))
         self.send_header("Cache-Control","no-store, private")
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
-        self.send_header("Content-Security-Policy","default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy","default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Strict-Transport-Security","max-age=31536000")
         if filename: self.send_header("Content-Disposition",'attachment; filename="'+filename+'"')
         if cookie: self.send_header("Set-Cookie",cookie)
@@ -1651,6 +1729,10 @@ class Handler(BaseHTTPRequestHandler):
         path=urlsplit(self.path).path.rstrip("/") or "/"
         if path=="/health":
             self.reply(200,"OK",mime="text/plain");return
+        if path=="/icon.svg":
+            self.reply(200,APP_ICON_SVG,mime="image/svg+xml");return
+        if path=="/apple-touch-icon.png":
+            self.reply(200,apple_icon_png(),mime="image/png");return
         token=valid_session(self.headers.get("Cookie"))
         if path=="/logout":
             revoke_session(token)
