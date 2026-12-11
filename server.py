@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.21"
+VERSION = "0.8.22"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -72,7 +72,7 @@ def apple_icon_png():
             raw.extend(round(sum(s[i] for s in samples)/4) for i in range(3))
     def chunk(kind,data):
         return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data)&0xffffffff)
-    _APP_ICON_PNG=b"\\x89PNG\\r\\n\\x1a\\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",size,size,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(bytes(raw),9))+chunk(b"IEND",b"")
+    _APP_ICON_PNG=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",size,size,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(bytes(raw),9))+chunk(b"IEND",b"")
     return _APP_ICON_PNG
 
 CSS += """
@@ -1598,7 +1598,7 @@ def test_exchange():
     assert '단기투자 손익' in render_coin_calendar("upbit",dict(orders=[ss],orders_ok=True,estimate=se),"2026-04","2026-04-01",dt.date(2026,12,11),mode="short")
     assert "장기투자" in coin_strategy_tabs("upbit","2026-04",None,"short")
     assert "/apple-touch-icon.png?v=21" in shell("")
-    assert "viewBox" in APP_ICON_SVG and apple_icon_png().startswith(b"\\x89PNG\\r\\n\\x1a\\n")
+    assert "viewBox" in APP_ICON_SVG and apple_icon_png().startswith(b"\x89PNG\r\n\x1a\n")
     assert struct.unpack(">II",apple_icon_png()[16:24])==(180,180)
     assert "+19,691" in calendar_pnl(Decimal(19691)) and "19,691원" in calendar_pnl(Decimal(19691))
     assert "≈+150만" in calendar_pnl(Decimal(1500000))
