@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
 
-VERSION = "0.8.8"
+VERSION = "0.8.9"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -565,6 +565,8 @@ def render(data, month=None, selected=None, view="calendar", refresh_status=None
 EXCHANGES={"upbit":("업비트","https://api.upbit.com","UPBIT"),"bithumb":("빗썸","https://api.bithumb.com","BITHUMB")}
 EXCHANGE_CACHE={}
 EXCHANGE_LOCK=threading.Lock()
+COIN_HISTORY={}
+COIN_HISTORY_LOCK=threading.Lock()
 
 class NoExchangeRedirect(HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):
@@ -626,7 +628,7 @@ def exchange_get(source,path,params=None,auth=False):
         if not access or not secret: raise ValueError("unconfigured")
         headers["Authorization"]="Bearer "+exchange_jwt(access,secret,params,source=="bithumb")
     # Only explicit read-only endpoints on fixed hosts. Never follow redirects with credentials.
-    if path not in ("/v1/accounts","/v1/ticker","/v1/market/all","/v1/orders/closed","/v1/orders"):
+    if path not in ("/v1/accounts","/v1/ticker","/v1/market/all","/v1/orders/closed","/v1/orders","/v1/order"):
         raise ValueError("unsupported endpoint")
     req=Request(base+path+("?"+query if query else ""),headers=headers,method="GET")
     with build_opener(NoExchangeRedirect()).open(req,timeout=8) as response:
@@ -781,7 +783,7 @@ def recent_exchange_orders(source,month=None):
                 if not start<=created<end: continue
                 seen.add(ident)
                 amount,amount_source=executed_order_amount(row,volume)
-                result.append(dict(id=hashlib.sha256((source+":"+ident).encode()).hexdigest(),market=market,side=side,q=volume,created=created,fee=optional_num(row,"paid_fee"),amount=amount,amount_source=amount_source))
+                result.append(dict(id=hashlib.sha256((source+":"+ident).encode()).hexdigest(),_uuid=ident,market=market,side=side,q=volume,created=created,fee=optional_num(row,"paid_fee"),amount=amount,amount_source=amount_source))
             except (KeyError,ValueError,TypeError,InvalidOperation): partial=True
     calls=0
     def request_rows(path,params):
@@ -879,6 +881,115 @@ def exchange_snapshot(source,force=False,month=None):
         EXCHANGE_CACHE[cache_key]=(result,time.monotonic())
         return result
 
+def prepare_coin_history(source,month):
+    # Explicit user-triggered read-only scan, one month per request.
+    a=exchange_snapshot(source,force=True,month=month)
+    if a.get("status")!="connected": return False
+    orders=[dict(r) for r in a["orders"]]
+    budget=24
+    for r in orders:
+        if r.get("amount") is not None and r.get("fee") is not None: continue
+        if not r.get("_uuid") or budget<=0: continue
+        budget-=1
+        try:
+            row=exchange_get(source,"/v1/order",{"uuid":r["_uuid"]},True)
+            if not isinstance(row,dict) or row.get("uuid")!=r["_uuid"] or dec(row.get("executed_volume"))!=r["q"]: continue
+            if row.get("market")!=r["market"] or row.get("side")!=r["side"]: continue
+            amount,origin=executed_order_amount(row,r["q"])
+            if amount is not None: r.update(amount=amount,amount_source=origin)
+            fee=optional_num(row,"paid_fee")
+            if fee is not None and fee>=0: r["fee"]=fee
+        except Exception: pass
+    with COIN_HISTORY_LOCK:
+        for k in list(COIN_HISTORY):
+            if k[1] not in available_months(): COIN_HISTORY.pop(k,None)
+        COIN_HISTORY[(source,month)]=(dict(a,orders=orders),time.monotonic())
+    return bool(a["orders_ok"] and a["complete"])
+
+def estimate_coin_history(history,month):
+    # Conditional order-date moving-average estimate, NOT exchange-confirmed P&L.
+    # Anchor inventory backwards to current balances. Transfers, staking and
+    # actual fill timestamps are not independently verified.
+    target=[r for r in history.get(month,{}).get("orders",[]) if r["side"]=="ask"]
+    empty=dict(total=None,rate=None,days={},sales={},known=0,missing=len(target),ready=False)
+    months=sorted(history)
+    if not months or month not in history or not all(a.get("orders_ok") for a in history.values()): return empty
+    last=history[months[-1]]
+    if not last.get("complete"): return empty
+    balances={h["currency"]:h["q"] for h in last["holdings"]}
+    rows=[r for m in months for r in history[m]["orders"]]
+    if len({r["id"] for r in rows})!=len(rows): return empty
+    bad=set(); markets={}
+    for r in rows:
+        quote,coin=r["market"].split("-",1)
+        if quote!="KRW":
+            bad.update((quote,coin));continue
+        markets.setdefault(coin,[]).append(r)
+    sales={}
+    for coin,rs in markets.items():
+        if coin in bad: continue
+        rs.sort(key=lambda r:r["created"])
+        if len({r["created"] for r in rs})!=len(rs): continue
+        opening=balances.get(coin,Decimal(0))-sum((r["q"] if r["side"]=="bid" else -r["q"] for r in rs),Decimal(0))
+        if opening<0: continue
+        q=opening; cost=Decimal(0) if q==0 else None; local={}
+        for r in rs:
+            n=r["q"]; amount=r.get("amount"); fee=r.get("fee")
+            valid=amount is not None and amount>0 and fee is not None and fee>=0
+            if r["side"]=="bid":
+                q+=n
+                cost=cost+amount+fee if cost is not None and valid else None
+            else:
+                if n>q: break
+                if cost is not None and valid:
+                    basis=cost*n/q
+                    pnl=amount-fee-basis
+                    local[r["id"]]=dict(pnl=pnl,basis=basis,rate=pnl*100/basis if basis>0 else None)
+                    cost-=basis
+                else: cost=None
+                q-=n
+                if q==0: cost=Decimal(0)
+        else:
+            if q==balances.get(coin,Decimal(0)): sales.update(local)
+    days={}
+    for r in target:
+        day=r["created"].astimezone(KST).date()
+        d=days.setdefault(day,dict(total=Decimal(0),basis=Decimal(0),known=0,missing=0))
+        s=sales.get(r["id"])
+        if s is None: d["missing"]+=1
+        else:
+            d["total"]+=s["pnl"];d["basis"]+=s["basis"];d["known"]+=1
+    for d in days.values():
+        d["total"]=d["total"] if d["known"] else None
+        d["rate"]=d["total"]*100/d["basis"] if d["known"] and not d["missing"] and d["basis"]>0 else None
+    known=sum(d["known"] for d in days.values())
+    missing=len(target)-known
+    total=sum((d["total"] for d in days.values() if d["known"]),Decimal(0)) if known or not target else None
+    basis=sum((d["basis"] for d in days.values()),Decimal(0))
+    return dict(total=total,rate=total*100/basis if total is not None and not missing and basis>0 else None,days=days,sales={r["id"]:sales[r["id"]] for r in target if r["id"] in sales},known=known,missing=missing,ready=True)
+
+def coin_estimate(source,a,month):
+    months=available_months()
+    with COIN_HISTORY_LOCK:
+        cached={m:COIN_HISTORY.get((source,m)) for m in months}
+    now=time.monotonic()
+    if any(v is None or now-v[1]>(600 if m==months[-1] else 21600) for m,v in cached.items()):
+        return dict(total=None,rate=None,days={},sales={},known=0,missing=sum(r["side"]=="ask" for r in a.get("orders",[])),ready=False)
+    history={m:v[0] for m,v in cached.items()}
+    # A new current-month trade or changed holding invalidates cached estimates.
+    old=history[month]
+    def signature(orders): return sorted((r["id"],r["q"]) for r in orders)
+    if signature(a["orders"])!=signature(old["orders"]) or {h["currency"]:h["q"] for h in a["holdings"]}!={h["currency"]:h["q"] for h in history[months[-1]]["holdings"]} or not a["orders_ok"]:
+        return dict(total=None,rate=None,days={},sales={},known=0,missing=sum(r["side"]=="ask" for r in a.get("orders",[])),ready=False)
+    return estimate_coin_history(history,month)
+
+def coin_scan_button(source,month,estimate):
+    note="최근 12개월 주문과 현재 수량을 대조합니다. 입출금·보상·실제 체결 시각은 미검증이므로 손익은 조건부 추정치입니다."
+    if estimate["ready"]: note+=" · 계산 "+str(estimate["known"])+"건 / 원가 미확인 "+str(estimate["missing"])+"건"
+    return '<section><div class="row"><h2>손익 계산</h2><button class="btn light compact" type="button" id="coin-scan" data-source="'+e(source)+'" data-months="'+e(json.dumps(available_months()))+'">12개월 원가 조회</button></div><p class="sub">'+e(note)+'</p><p id="coin-scan-status" role="status" class="sub"></p></section><script src="/coin-scan.js" defer></script>'
+
+COIN_SCAN_JS = """(()=>{const b=document.getElementById("coin-scan");if(!b)return;const s=document.getElementById("coin-scan-status");b.onclick=async()=>{b.disabled=true;let done=0,failed=0;try{const months=JSON.parse(b.dataset.months);for(const month of months){s.textContent=month+" 조회 중 ("+(done+failed+1)+"/"+months.length+")";try{const r=await fetch("/coin-history.json?"+new URLSearchParams({source:b.dataset.source,month}),{credentials:"same-origin",cache:"no-store"});if(!r.ok||!(await r.json()).ok)failed++;else done++}catch(e){failed++}}s.textContent="조회 "+done+"개월 · 미완료 "+failed+"개월";if(!failed)location.reload()}finally{b.disabled=false}}})();"""
+
 def account_nav(source="stock"):
     links=(("all","전체"),("stock","미니스탁"),("upbit","업비트"),("bithumb","빗썸"))
     return '<div class="row"><a href="/app?view=archive">누적 보관</a><a href="/app?view=monthly">월별 투자 성과</a></div><nav class="tabs" aria-label="계좌 선택">'+''.join('<a class="'+("active" if source==key else "")+'" href="'+("/app" if key=="stock" else "/app?view=accounts&amp;source="+key)+'"'+(' aria-current="page"' if key==source else '')+'>'+label+'</a>' for key,label in links)+'</nav>'
@@ -911,6 +1022,7 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
     if chosen is None or not start<=chosen<=end:
         chosen=max(grouped,default=end)
     partial=not a.get("orders_ok")
+    est=a.get("estimate",dict(total=None,rate=None,days={},sales={},known=0,missing=0,ready=False))
     buys=sum(r["side"]=="bid" for rs in grouped.values() for r in rs)
     sells=sum(r["side"]=="ask" for rs in grouped.values() for r in rs)
     def url(mon=month,day=None):
@@ -919,7 +1031,7 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
     all_orders=[r for rs in grouped.values() for r in rs]
     buy_amount=coin_amount_summary(all_orders,"bid")
     sell_amount=coin_amount_summary(all_orders,"ask")
-    body='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · 매도 확정 손익</small><div class="amount">—</div><small>매도 원가 및 체결 이력 미검증</small><div class="metrics"><div class="metric"><small>매수</small><b>'+str(buys)+("+" if partial else "")+'건</b></div><div class="metric"><small>매도</small><b>'+str(sells)+("+" if partial else "")+'건</b></div><div class="metric"><small>거래일</small><b>'+str(len(grouped))+("+" if partial else "")+'일</b></div></div></section>'
+    body='<section class="hero"><small>'+str(y)+'년 '+str(m)+'월 · 매도 손익 (추정'+(' · 확인분' if est["missing"] and est["known"] else '')+')</small><div class="amount '+tone(est["total"])+'">'+money(est["total"],True)+'</div><small>'+('매도 원가 대비 수익률 '+rate(est["rate"]) if est["rate"] is not None else '매도 원가 미확인 또는 수익률 산출 불가')+'</small><div class="metrics"><div class="metric"><small>매수</small><b>'+str(buys)+("+" if partial else "")+'건</b></div><div class="metric"><small>매도</small><b>'+str(sells)+("+" if partial else "")+'건</b></div><div class="metric"><small>거래일</small><b>'+str(len(grouped))+("+" if partial else "")+'일</b></div></div></section>'
     monthly_amounts='<section><h2>월별 거래금액 (원화 거래)</h2><div class="line row"><span>매수 체결금액</span><strong>'+e(coin_amount_label(buy_amount))+'</strong></div><div class="row"><span>매도 체결금액</span><strong>'+e(coin_amount_label(sell_amount))+'</strong></div><p class="sub">매매금액은 손익이 아닙니다. 수수료 제외 · 비원화 거래와 금액 미확인 주문은 합계 제외'+(" · 일부 조회" if partial else "")+'</p></section>'
     body+='<section><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><label>최근 12개월</label><select name="month">'+''.join('<option value="'+mon+'"'+(' selected' if mon==month else '')+'>'+mon[:4]+'년 '+str(int(mon[5:]))+'월</option>' for mon in reversed(months))+'</select><button class="btn light compact">이동</button></form><div class="monthnav">'
     body+=('<a class="arrow" aria-label="이전 달" href="'+url(months[ix-1])+'">‹</a>' if ix>0 else '<span class="arrow off">‹</span>')
@@ -935,13 +1047,16 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
             n_buy=sum(r["side"]=="bid" for r in rs)
             n_sell=len(rs)-n_buy
             color="sun" if d.weekday()==6 else "sat" if d.weekday()==5 else ""
-            cls="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==today else "")
+            daily=est["days"].get(d,{})
+            pnl=daily.get("total")
+            fully_known=pnl is not None and not daily.get("missing")
+            cls="day"+(" muted" if not active else "")+(" chosen" if d==chosen else "")+(" today" if d==today else "")+(" up" if fully_known and pnl>0 else " down" if fully_known and pnl<0 else "")
             body+=('<a class="'+cls+'" href="'+url(day=d)+'#coin-detail"'+(' aria-current="date"' if d==chosen else '')+'>' if active else '<div class="'+cls+'">')+'<span class="'+color+'">'+str(d.day)+'</span>'
+            if pnl is not None: body+='<small class="pnl '+tone(pnl)+'">'+money(pnl,True)+('*' if daily.get("missing") else '')+'</small>'
+            elif n_sell: body+='<small class="count">손익 미확인</small>'
             if rs: body+='<small class="count">'+str(len(rs))+("+" if partial else "")+'건</small>'
-            if n_buy: body+='<small>매수 '+str(n_buy)+'</small>'
-            if n_sell: body+='<small>매도 '+str(n_sell)+'</small>'
             body+='</a>' if active else '</div>'
-    body+='</div><p class="sub">날짜를 누르면 상세 내역과 체결금액 표시 · 주문 생성일 기준 · 손익 색상은 원가 검증 후 적용</p>'
+    body+='</div><p class="sub">초록 수익 · 빨강 손실 · 조건부 추정 · * 일부 매도 제외 · 날짜를 누르면 상세 내역 표시</p>'
     diagnostic=a.get("order_diagnostic",{})
     if partial: body+='<p class="warn">일부 또는 전체 주문 조회 미완료 · 빈 날짜는 거래가 없음을 보장하지 않습니다.</p>'
     elif not grouped: body+='<p class="sub">선택 월에 조회된 체결 주문이 없습니다. 이전 달도 선택할 수 있습니다.</p>'
@@ -951,29 +1066,34 @@ def render_coin_calendar(source,a,month,selected=None,today=None):
     latest=diagnostic.get("newest_month")
     if latest and latest!=month and latest in months:
         body+='<p><a class="btn light compact" href="'+url(latest)+'">조회된 최근 거래 월 '+e(latest)+' 이동</a></p>'
-    body+='</section><section id="coin-detail"><div class="detailhead"><div class="row"><h2>'+chosen.strftime("%m월 %d일")+' 매매 내역</h2><span class="tag">선택 날짜</span></div><div class="detailpnl">—</div><small>매도 확정 손익 · 원가 검증 필요</small></div>'
+    chosen_pnl=est["days"].get(chosen,{})
+    body+='</section><section id="coin-detail"><div class="detailhead"><div class="row"><h2>'+chosen.strftime("%m월 %d일")+' 매매 내역</h2><span class="tag">선택 날짜</span></div><div class="detailpnl '+tone(chosen_pnl.get("total"))+'">'+money(chosen_pnl.get("total"),True)+'</div><small>매도 손익 (추정) · '+rate(chosen_pnl.get("rate"))+'</small></div>'
     rs=grouped.get(chosen,[])
     if not rs: body+='<p class="sub">조회된 주문 없음'+(' · 조회 미완료' if partial else '')+'</p>'
     else:
         body+='<div class="line row"><span>매수 체결금액</span><strong>'+e(coin_amount_label(coin_amount_summary(rs,"bid")))+'</strong></div><div class="line row"><span>매도 체결금액</span><strong>'+e(coin_amount_label(coin_amount_summary(rs,"ask")))+'</strong></div>'
     for r in sorted(rs,key=lambda r:r["created"],reverse=True):
         body+='<div class="line"><div class="row"><strong>'+e(r["market"])+'</strong><span class="tag '+("buy" if r["side"]=="bid" else "sell")+'">'+("매수" if r["side"]=="bid" else "매도")+'</span></div><div class="row"><small>'+e(r["created"].strftime("%H:%M"))+' · 주문 생성 시각</small><span>체결수량 '+qty(r["q"])+'</span></div><div class="row"><small>체결금액 (수수료 제외)</small><strong>'+e(order_amount_label(r))+'</strong></div></div>'
-    return body+'</section>'+monthly_amounts
+        if r['id'] in est['sales']:
+            sale=est['sales'][r['id']]
+            body+='<div class="row"><small>매도 손익 (추정)</small><strong class="'+tone(sale['pnl'])+'">'+money(sale['pnl'],True)+' / '+rate(sale['rate'])+'</strong></div>'
+    return body+'</section>'+monthly_amounts+coin_scan_button(source,month,est)
 
 def coin_tabs(source,month,selected,coin_view):
     return '<nav class="tabs" aria-label="메뉴">'+''.join('<a class="'+('active' if coin_view==key else '')+'" href="'+e("/app?"+urlencode(dict(view="accounts",source=source,month=month,coin_view=key,**({"day":selected} if selected else {}))))+'"'+(' aria-current="page"' if coin_view==key else '')+'>'+label+'</a>' for key,label in (("calendar","손익 달력"),("holdings","보유 종목"),("performance","성과 분석"),("settings","관리")))+'</nav>'
 
 def coin_performance(source,a,month):
     orders=a.get("orders",[])
+    est=a.get("estimate",dict(total=None,rate=None,days={},sales={},known=0,missing=0,ready=False))
     options=''.join('<option value="'+m+'"'+(' selected' if m==month else '')+'>'+m[:4]+'년 '+str(int(m[5:]))+'월</option>' for m in reversed(available_months()))
     body='<section><form class="monthpick" method="get" action="/app"><input type="hidden" name="view" value="accounts"><input type="hidden" name="source" value="'+e(source)+'"><input type="hidden" name="coin_view" value="performance"><label>분석할 월</label><select name="month">'+options+'</select><button class="btn light compact">이동</button></form></section>'
-    body+='<section class="hero"><small>'+e(month)+' · 월간 매도 확정 손익</small><div class="amount">—</div><small>매도 원가 및 체결 이력 미검증</small></section><section><h2>월간 거래 분석</h2>'
+    body+='<section class="hero"><small>'+e(month)+' · 월간 매도 손익 (추정)</small><div class="amount '+tone(est["total"])+'">'+money(est["total"],True)+'</div><small>매도 원가 대비 수익률 '+rate(est["rate"])+'</small></section><section><h2>월간 거래 분석</h2>'
     for side,label in (("bid","매수"),("ask","매도")):
         n=sum(r["side"]==side for r in orders)
         body+='<div class="line row"><span>'+label+' 건수</span><strong>'+str(n)+("+" if not a.get("orders_ok") else "")+'건</strong></div><div class="line row"><span>'+label+' 체결금액 (원화)</span><strong>'+e(coin_amount_label(coin_amount_summary(orders,side)))+'</strong></div>'
     body+='<p class="sub">체결금액은 손익이 아닙니다. 수수료 제외 · 비원화 및 금액 미확인 주문 제외.</p>'
     if not a.get("orders_ok"): body+='<p class="warn">일부 거래 조회 미완료</p>'
-    return body+'</section><section><h2>월간 누적 손익 / 수익률</h2><p class="warn">과거 매수 원가와 체결 내역을 검증하기 전에는 손익 그래프와 수익률을 표시하지 않습니다.</p><a href="/app?view=monthly">월별 투자 성과</a></section>'
+    return body+'</section><section><h2>월간 누적 손익 / 수익률</h2><p class="sub">매도 원가 대비 수익률 '+rate(est["rate"])+' · 전체 계좌 투자 수익률과 다릅니다. 원가 미확인 '+str(est["missing"])+'건</p><a href="/app?view=monthly">월별 투자 성과</a></section>'+coin_scan_button(source,month,est)
 
 def render_accounts(source,csrf,force=False,month=None,selected=None,coin_view="calendar"):
     month=resolve_month(month)
@@ -1009,6 +1129,8 @@ def render_accounts(source,csrf,force=False,month=None,selected=None,coin_view="
     else:
         label,_,prefix=EXCHANGES[source]
         archive_parts.append(archive_html(source,a))
+        if a["status"]=="connected" and coin_view in ("calendar","performance"):
+            a=dict(a,estimate=coin_estimate(source,a,month))
         body+=coin_tabs(source,month,selected,coin_view)
         if a["status"]=="connected":
             if coin_view=="calendar":
@@ -1044,9 +1166,9 @@ def test_exchange():
     assert executed_order_amount({"executed_funds":"1200"},Decimal(2))==(Decimal(1200),"reported")
     assert executed_order_amount({"avg_price":"600"},Decimal(2))==(Decimal(1200),"average")
     assert executed_order_amount({"trades":[{"volume":"2","funds":"1200"}]},Decimal(2))==(Decimal(1200),"fills")
-    sample=dict(orders=[dict(created=dt.datetime(2026,12,5,12,tzinfo=KST),side="bid",market="KRW-BTC",q=Decimal(1),amount=Decimal(1200),amount_source="reported")],orders_ok=False)
+    sample=dict(orders=[dict(id="sample",created=dt.datetime(2026,12,5,12,tzinfo=KST),side="bid",market="KRW-BTC",q=Decimal(1),amount=Decimal(1200),amount_source="reported")],orders_ok=False)
     page=render_coin_calendar("upbit",sample,"2026-12","2026-12-05",dt.date(2026,12,11))
-    assert "1,200원" in page and "KRW-BTC" in page and "매수 1" in page and "조회 미완료" in page and "coin-detail" in page
+    assert "1,200원" in page and "KRW-BTC" in page and "1+건" in page and "조회 미완료" in page and "coin-detail" in page
     lo,hi=order_month_bounds("2026-02",dt.datetime(2026,12,11,tzinfo=KST))
     assert lo.day==1 and lo.month==2 and hi.month==3 and (hi-lo).days==28
     token=exchange_jwt("test","secret",{"market":"KRW-BTC"},True)
@@ -1072,6 +1194,15 @@ def test_exchange():
     assert 'aria-current="page">보유 종목' in tabs
     assert "선택 날짜" in page and page.index("coin-detail")<page.index("월별 거래금액")
     assert "월간 누적 손익 / 수익률" in coin_performance("upbit",sample,"2026-12")
+    buy=dict(id="b",market="KRW-BTC",side="bid",q=Decimal(2),amount=Decimal(200),fee=Decimal(2),created=dt.datetime(2026,3,1,tzinfo=KST))
+    sell=dict(id="s",market="KRW-BTC",side="ask",q=Decimal(1),amount=Decimal(150),fee=Decimal(1),created=dt.datetime(2026,3,2,tzinfo=KST))
+    hist={"2026-03":dict(orders=[buy,sell],orders_ok=True,complete=True,holdings=[dict(currency="BTC",q=Decimal(1))])}
+    est=estimate_coin_history(hist,"2026-03")
+    assert est["total"]==48 and est["known"]==1 and est["missing"]==0 and est["rate"]==Decimal(4800)/101
+    hist["2026-03"]["holdings"][0]["q"]=Decimal(2)
+    assert estimate_coin_history(hist,"2026-03")["total"] is None
+    hist["2026-03"]["orders_ok"]=False
+    assert not estimate_coin_history(hist,"2026-03")["ready"]
     print("TRADE_NOTE_EXCHANGE_SELFTEST OK "+VERSION,flush=True)
 
 ARCHIVE_JS = "(()=>{\n\"use strict\";\nconst $=id=>document.getElementById(id);\nconst status=$(\"archive-status\");\nconst labels={stock:\"미니스탁\",upbit:\"업비트\",bithumb:\"빗썸\"};\nfunction say(t){if(status)status.textContent=t;else if(document.querySelector(\".tn-archive-payload\")){let el=$(\"tn-save-status\");if(!el){el=document.createElement(\"p\");el.id=\"tn-save-status\";el.className=\"sub\";document.querySelector(\"main\").append(el)}el.textContent=t}}\nfunction db(){return new Promise((resolve,reject)=>{const r=indexedDB.open(\"trade-note-archive-v1\",1);r.onupgradeneeded=()=>r.result.createObjectStore(\"records\",{keyPath:\"key\"});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction read(d){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readonly\"),r=tx.objectStore(\"records\").getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}\nfunction valid(p){return p&&p.schema===1&&Object.hasOwn(labels,p.source)&&/^[a-f0-9]{64}$/.test(p.scope)&&Number.isFinite(Date.parse(p.stamp))&&Array.isArray(p.orders)&&p.orders.length<=100000&&p.orders.every(o=>o&&typeof o.name===\"string\"&&typeof o.q===\"string\"&&/^\\d{4}-\\d{2}-\\d{2}$/.test(o.day)&&typeof o.side===\"string\")&&(p.source===\"stock\"?/^\\d{4}-\\d{2}$/.test(p.month)&&Array.isArray(p.daily)&&p.orders.every(o=>o.day.startsWith(p.month)):p.orders.every(o=>/^[a-f0-9]{64}$/.test(o.id)))}\nfunction rows(p){if(!valid(p))throw Error(\"invalid\");const base=p.source+\":\"+p.scope+\":\";\nif(p.source===\"stock\")return [{...p,key:base+p.month}];\nreturn p.orders.map(o=>({schema:1,source:p.source,scope:p.scope,stamp:p.stamp,orders:[o],key:base+o.id}))}\nfunction write(d,rs){return new Promise((resolve,reject)=>{const tx=d.transaction(\"records\",\"readwrite\"),store=tx.objectStore(\"records\");tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);for(const r of rs){const req=store.get(r.key);req.onsuccess=()=>{const old=req.result;if(!old||Date.parse(r.stamp)>=Date.parse(old.stamp)){if(old&&r.source===\"stock\"&&old.pnl_status===\"verified\"&&r.pnl_status!==\"verified\"){if(old.end===r.end){r.pnl=old.pnl;r.pnl_status=old.pnl_status;r.daily=old.daily}else{r.previous_verified=old.previous_verified||{end:old.end,pnl:old.pnl,daily:old.daily}}}store.put(r)}}}})}\nfunction text(tag,t,parent){const n=document.createElement(tag);n.textContent=t;parent.append(n);return n}\nasync function show(d){if(!$(\"archive-list\"))return;const el=$(\"archive-list\");el.replaceChildren();let all=await read(d), filter=$(\"archive-source\").value;let rs=all.filter(r=>filter===\"all\"||r.source===filter);text(\"p\",\"저장된 매매/주문 \"+rs.reduce((n,r)=>n+r.orders.length,0)+\"건 · 주식 월별 기록 \"+rs.filter(r=>r.source===\"stock\").length+\"개월\",el);\nconst groups=new Map();for(const r of rs){const month=r.source===\"stock\"?r.month:r.orders[0]?.day.slice(0,7);if(!month)continue;const k=r.source+\" \"+month+\" \"+r.scope;let g=groups.get(k);if(!g){g={source:r.source,month,orders:[],pnl:null,verified:false};groups.set(k,g)}g.orders.push(...r.orders);if(r.source===\"stock\"){g.pnl=r.pnl;g.verified=r.pnl_status===\"verified\"}}\nfor(const g of [...groups.values()].sort((a,b)=>b.month.localeCompare(a.month)||a.source.localeCompare(b.source))){const det=document.createElement(\"details\");det.className=\"line\";el.append(det);text(\"summary\",labels[g.source]+\" · \"+g.month+\" · \"+g.orders.length+\"건\"+(g.pnl!==null?\" · \"+(g.verified?\"\":\"미검증 \")+g.pnl+\"원\":\"\"),det);for(const o of g.orders.sort((a,b)=>b.day.localeCompare(a.day))){text(\"p\",o.day+\" · \"+o.name+\" · \"+([\"02\",\"bid\"].includes(o.side)?\"매수\":\"매도\")+\" \"+o.q+(o.p?\" × \"+o.p+\"원\":\"\"),det)}}\n}\nasync function fetchP(source,month){const q=new URLSearchParams({source});if(month)q.set(\"month\",month);const r=await fetch(\"/archive.json?\"+q,{credentials:\"same-origin\",cache:\"no-store\"});if(!r.ok)throw Error(\"조회 실패\");return (await r.json()).payload}\nasync function sync(d){const btn=$(\"archive-sync\");btn.disabled=true;let done=0,miss=0;try{const now=new Date();const parts=new Intl.DateTimeFormat(\"en-CA\",{timeZone:\"Asia/Seoul\",year:\"numeric\",month:\"2-digit\"}).formatToParts(now);const y=Number(parts.find(p=>p.type===\"year\").value),m=Number(parts.find(p=>p.type===\"month\").value);const targets=[];for(let i=11;i>=0;i--){const a=new Date(Date.UTC(y,m-1-i,1));for(const src of [\"stock\",\"upbit\",\"bithumb\"])targets.push([src,a.toISOString().slice(0,7)])}for(const [src,mon] of targets){say(\"동기화 \"+(done+miss+1)+\"/\"+targets.length+\" · \"+labels[src]+\" \"+(mon||\"\"));try{const p=await fetchP(src,mon);if(!p){miss++;continue}await write(d,rows(p));if(p.partial)miss++;else done++}catch(e){miss++}}say(\"동기화 완료: \"+done+\"개 조회 저장 · \"+miss+\"개 미연동/미완료\");await show(d)}finally{btn.disabled=false}}\nasync function main(){if(!status&&!document.querySelector(\".tn-archive-payload\"))return;let d;try{d=await db();for(const el of document.querySelectorAll(\".tn-archive-payload\"))await write(d,rows(JSON.parse(el.dataset.payload)));say(\"기기 보관 저장 완료\");if(!status){d.close();return}await show(d);$(\"archive-source\").onchange=()=>show(d).catch(()=>say(\"저장 조회 실패\"));$(\"archive-sync\").onclick=()=>sync(d).catch(()=>say(\"동기화 중 오류\"));$(\"archive-export\").onclick=async()=>{try{const records=await read(d);const blob=new Blob([JSON.stringify({schema:\"trade-note-device-archive-1\",records},null,2)],{type:\"application/json\"});const url=URL.createObjectURL(blob),a=document.createElement(\"a\");a.href=url;a.download=\"TRADE_NOTE_backup_\"+new Date().toISOString().slice(0,10)+\".json\";a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);say(\"백업 파일 저장을 시작했습니다. 파일 앱에서 확인하세요.\")}catch(e){say(\"백업 실패\")}};$(\"archive-import\").onchange=async e=>{try{const f=e.target.files[0];if(!f)return;if(f.size>50*1024*1024)throw Error(\"size\");const b=JSON.parse(await f.text());if(b.schema!==\"trade-note-device-archive-1\"||!Array.isArray(b.records)||b.records.length>100000||!b.records.every(valid))throw Error(\"format\");if(!confirm(\"백업의 거래정보를 이 기기에 병합할까요?\"))return;await write(d,b.records.flatMap(rows));await show(d);say(\"백업 병합 완료\")}catch(e){say(\"백업 복원 실패: 파일 형식을 확인하세요.\")}finally{e.target.value=\"\"}}}catch(e){say(\"이 기기의 저장소에 접근하지 못했습니다. Safari 설정을 확인하세요.\")}}\nmain();\n})();"
@@ -1200,6 +1331,19 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/logout":
             revoke_session(token)
             self.reply(303,cookie="tn_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",location="/");return
+        if path=="/coin-scan.js":
+            self.reply(200,COIN_SCAN_JS,mime="application/javascript; charset=utf-8");return
+        if path=="/coin-history.json":
+            if not token:
+                self.reply(401,"{}",mime="application/json");return
+            try:
+                q=parse_qs(urlsplit(self.path).query)
+                source=q.get("source",[""])[0];month=q.get("month",[""])[0]
+                if source not in EXCHANGES or month not in available_months(): raise ValueError("invalid")
+                ok=prepare_coin_history(source,month)
+                self.reply(200,json.dumps(dict(ok=ok)),mime="application/json")
+            except Exception: self.reply(503,"{}",mime="application/json")
+            return
         if path=="/monthly.js":
             self.reply(200,MONTHLY_JS,mime="application/javascript; charset=utf-8");return
         if path=="/archive.js":
