@@ -23,8 +23,9 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from kis_probe import request
+import passkeys
 
-VERSION = "0.8.29"
+VERSION = "0.8.30"
 KST = dt.timezone(dt.timedelta(hours=9))
 LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
@@ -76,8 +77,13 @@ def e(value):
 def shell(body):
     return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#eef3f8"><meta name="apple-mobile-web-app-title" content="TRADE NOTE"><link rel="icon" type="image/png" href="/apple-touch-icon.png?v=23"><link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=23"><title>TRADE NOTE</title><style>'+CSS+'</style><main><header class="top"><div class="brand"><div class="mark" aria-hidden="true"><img src="/apple-touch-icon.png?v=23" alt="" width="44" height="44"></div><div><h1>TRADE NOTE</h1><small>나의 투자 기록 · v'+VERSION+'</small></div></div></header>'+body+'</main><script src="/navigation.js" defer></script><script src="/archive.js" defer></script></html>'
 
-def login_page(message=""):
-    return shell('<section><h2>한국투자증권 계좌 연결</h2><p>기존 진단 비밀번호로 로그인하면 국내주식 체결내역과 매도 확정 손익을 자동 조회합니다.</p><form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label><label style="display:flex;align-items:center;gap:8px;margin:0 0 14px"><input type="checkbox" name="remember" value="1" style="width:auto;margin:0">이 개인 기기에서 7일간 로그인 유지</label><button>내 거래내역 불러오기</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 기본 12시간 · 개인 기기 선택 시 7일 유지 · 공용 기기에서는 선택하지 마세요. Safari 암호 자동완성 사용 가능</small></section>')
+def login_page(message="", registered=False):
+    quick = ('<button type="button" id="tn-passkey-login" style="width:100%;margin:4px 0 10px">Face ID / 기기 인증으로 로그인</button><p class="sub" id="tn-passkey-status" role="status"></p><button type="button" id="tn-passkey-remove" class="btn light" style="margin:0 0 12px">이 기기 간편 로그인 해제</button>' if registered and passkeys.webauthn else '')
+    enroll = ('<label style="display:flex;align-items:center;gap:8px;margin:0 0 14px"><input type="checkbox" name="enroll" value="1" style="width:auto;margin:0">이 기기에서 Face ID 간편 로그인 등록</label>' if passkeys.webauthn and not registered else '')
+    return shell('<section><h2>안전하게 내 거래내역 열기</h2><p class="sub">한국투자증권 · 읽기 전용</p>'+quick+'<form method="post" action="/login"><input type="text" name="username" value="trade-note" autocomplete="username" readonly style="position:absolute;left:-10000px;width:1px;height:1px" tabindex="-1" aria-hidden="true"><label>앱 연결 비밀번호<input type="password" name="password" required autocomplete="current-password"></label>'+enroll+'<label style="display:flex;align-items:center;gap:8px;margin:0 0 14px"><input type="checkbox" name="remember" value="1" style="width:auto;margin:0">이 개인 기기에서 7일간 로그인 유지</label><button style="width:100%">비밀번호로 로그인</button></form><p class="warn">'+e(message)+'</p><small>읽기 전용 · 주문 기능 없음 · 기본 12시간 · 개인 기기 선택 시 7일 유지 · 공용 기기에서는 선택하지 마세요.</small></section><script src="/passkey.js" defer></script>')
+
+def passkey_setup_page():
+    return shell('<section><h2>Face ID 간편 로그인</h2><p>등록하면 다음 로그인부터 기기 인증으로 열 수 있습니다. 생체정보와 비밀번호는 앱에 저장되지 않습니다.</p><button type="button" id="tn-register" style="width:100%">이 기기에 간편 로그인 등록</button><p id="tn-passkey-status" role="status" class="warn"></p><p><a href="/app">나중에 등록하기</a></p><small>Safari에서 사이트 데이터를 지우면 다시 등록해야 합니다. 기기 인증에는 기기 암호가 사용될 수도 있습니다.</small></section><script src="/passkey.js" defer></script>')
 
 def dec(value):
     if value is None or str(value).strip() == "":
@@ -1774,7 +1780,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy","default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Strict-Transport-Security","max-age=31536000")
         if filename: self.send_header("Content-Disposition",'attachment; filename="'+filename+'"')
-        if cookie: self.send_header("Set-Cookie",cookie)
+        if cookie:
+            for value in (cookie if isinstance(cookie,list) else [cookie]): self.send_header("Set-Cookie",value)
         if location: self.send_header("Location",location)
         self.end_headers()
         if raw: self.wfile.write(raw)
@@ -1787,6 +1794,13 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/apple-touch-icon.png":
             self.reply(200,apple_icon_png(),mime="image/png");return
         token=valid_session(self.headers.get("Cookie"))
+        if path=="/passkey.js":
+            from pathlib import Path
+            self.reply(200,Path(__file__).with_name("passkey.js").read_text(),mime="application/javascript; charset=utf-8");return
+        if path=="/passkey/setup":
+            if token and passkeys.webauthn and passkeys.enrollment_allowed(token): self.reply(200,passkey_setup_page())
+            else: self.reply(303,location="/app")
+            return
         if path=="/logout":
             revoke_session(token)
             self.reply(303,cookie="tn_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",location="/");return
@@ -1852,7 +1866,9 @@ class Handler(BaseHTTPRequestHandler):
         if path not in ("/","/app","/diagnostic","/index.html"):
             self.reply(404,"Not found",mime="text/plain");return
         if not token:
-            self.reply(200,login_page());return
+            try: registered=bool(passkeys.read(session_key(),self.headers.get("Cookie")))
+            except ValueError: registered=False
+            self.reply(200,login_page(registered=registered));return
         try:
             query=parse_qs(urlsplit(self.path).query)
             view=query.get("view",["calendar"])[0]
@@ -1869,6 +1885,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         global LAST_LOGIN
         path=urlsplit(self.path).path.rstrip("/")
+        if path.startswith("/passkey/"):
+            try:
+                if not passkeys.webauthn or self.headers.get("Origin")!=passkeys.ORIGIN: raise ValueError("origin")
+                n=int(self.headers.get("Content-Length","0"))
+                if not 0<n<=32768 or self.headers.get("Content-Type","").split(";")[0]!="application/json": raise ValueError("body")
+                req=json.loads(self.rfile.read(n))
+                if path=="/passkey/remove":
+                    self.reply(200,'{"ok":true}',cookie=passkeys.cookie("",0),mime="application/json");return
+                _,_,mode,step=path.split("/")
+                key=session_key(); token=valid_session(self.headers.get("Cookie")); rec=passkeys.read(key,self.headers.get("Cookie"))
+                binding=token if mode=="register" else (rec or {}).get("binding") if mode=="login" else None
+                if not binding: raise ValueError("binding")
+                if step=="begin":
+                    self.reply(200,json.dumps(passkeys.begin(mode,key,binding,rec)),mime="application/json");return
+                if step=="finish":
+                    ticket=passkeys.finish(mode,key,binding,req["nonce"],req["credential"],rec)
+                    cookies=[passkeys.cookie(ticket)]
+                    if mode=="login":
+                        cookies.append("tn_session="+create_session()+"; Max-Age="+str(SESSION_SECONDS)+"; Path=/; Secure; HttpOnly; SameSite=Strict")
+                    self.reply(200,'{"ok":true}',cookie=cookies,mime="application/json");return
+                raise ValueError("path")
+            except Exception:
+                self.reply(403,'{"ok":false}',mime="application/json");return
         if path=="/egress":
             token=valid_session(self.headers.get("Cookie"))
             if not token:
@@ -1921,7 +1960,11 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403,login_page("비밀번호를 확인하세요."));return
         token=create_session(remember)
         ttl=REMEMBER_SECONDS if remember else SESSION_SECONDS
-        self.reply(303,cookie="tn_session="+token+"; Max-Age="+str(ttl)+"; Path=/; Secure; HttpOnly; SameSite=Strict",location="/app")
+        location="/app"
+        if passkeys.webauthn and login.get("enroll",[""])[0]=="1":
+            try: passkeys.authorize_enrollment(token); location="/passkey/setup"
+            except ValueError: pass
+        self.reply(303,cookie="tn_session="+token+"; Max-Age="+str(ttl)+"; Path=/; Secure; HttpOnly; SameSite=Strict",location=location)
 
 def test_order_history():
     global exchange_get
